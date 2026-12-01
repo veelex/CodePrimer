@@ -1,11 +1,24 @@
 package dev.ide.ui.screens
 
+import dev.ide.ui.LocalBackendText
+import dev.ide.ui.platform.excludeSystemGestures
 import dev.ide.ui.backend.RunGutter
 import dev.ide.ui.backend.TestOutput
 import dev.ide.ui.LocalPluginFileOpener
 import dev.ide.ui.LocalPluginNavigator
 import dev.ide.ui.theme.Ide
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import dev.ide.ui.platform.transientStatusBarHeight
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.ui.Alignment
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -19,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -46,12 +60,7 @@ import dev.ide.ui.components.IconButtonCa
 import dev.ide.ui.generated.resources.zen_exit
 import dev.ide.ui.icons.CaIcons
 import dev.ide.ui.platform.touchInput
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.systemGestures
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PlainTooltip
@@ -61,20 +70,19 @@ import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.ui.unit.dp
 import dev.ide.ui.editor.BlockEditor
+import dev.ide.ui.editor.CaretStyle
 import dev.ide.ui.editor.CodeEditor
 import dev.ide.ui.editor.engine.DaemonPass
 import dev.ide.ui.editor.core.isLarge
 import dev.ide.ui.editor.engine.EditorEngineDaemon
 import dev.ide.ui.editor.folding.FoldRegion
 import dev.ide.ui.editor.preview.ComposePreviewPane
-import dev.ide.ui.editor.preview.LayoutPreviewPane
 import dev.ide.ui.editor.preview.MarkdownPreviewPane
 import dev.ide.ui.editor.preview.PluginPreviewPane
 import dev.ide.ui.editor.preview.ResourcePreviewPane
 import dev.ide.ui.ext.EditorPreviewRegistry
 import dev.ide.ui.ext.ViewModeContext
 import dev.ide.ui.ext.ViewModeRegistry
-import dev.ide.ui.editor.preview.isLayoutPreviewable
 import dev.ide.ui.editor.preview.isMarkdownPreviewable
 import dev.ide.ui.editor.preview.isPreviewable
 import dev.ide.ui.ext.ToolWindowAnchor
@@ -94,6 +102,12 @@ import kotlinx.coroutines.withContext
  * layouts. The wide layout frames everything below the bar with its stripes and panes (see [frame]). When no file is open it shows a placeholder; otherwise it runs the per-file analysis + breadcrumb
  * effects and renders the active [EditorViewMode] (code / blocks / preview / split).
  */
+/** The Learn task banner while a lesson runs in this project, provided by [EditorScreen]; null otherwise. */
+internal val LocalLessonBanner = androidx.compose.runtime.staticCompositionLocalOf<(@Composable () -> Unit)?> { null }
+
+/** The open project's notice about a plugin it needs and does not have, provided by [EditorScreen]; null otherwise. */
+internal val LocalProjectNotice = androidx.compose.runtime.staticCompositionLocalOf<(@Composable () -> Unit)?> { null }
+
 @Composable
 internal fun EditorCenter(
     state: IdeUiState,
@@ -110,12 +124,37 @@ internal fun EditorCenter(
     frame: (@Composable (editorBody: @Composable () -> Unit) -> Unit)? = null,
 ) {
     val project = state.backend.project
+    // A language server's own edits (workspace/applyEdit outside a command): applied like a multi-file fix.
+    LaunchedEffect(state.backend) {
+        state.backend.editor.externalEdits.collect { edits -> state.applyWorkspaceEdits(edits) }
+    }
+    // Local history for the active tab, opened from the top bar's ⋯ menu.
+    if (state.localHistoryOpen) {
+        val file = state.active
+        if (file == null) state.localHistoryOpen = false
+        else LocalHistorySheet(state, file, onDismiss = { state.localHistoryOpen = false })
+    }
     val depsState by state.backend.deps.depsState.collectAsState()
     val depsScope = rememberCoroutineScope()
+    // "Report a false error" on a diagnostic: the report is built, shown in full, then shared or copied.
+    var falseErrorReport by remember { mutableStateOf<FalseErrorReportState?>(null) }
+    falseErrorReport?.let { report ->
+        val hostFiles = dev.ide.ui.LocalHostFileActions.current
+        val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+        FalseErrorReportDialog(
+            state = report,
+            onShare = if (hostFiles.canShare) ({ text ->
+                depsScope.launch { state.backend.diagnostics.saveFalseErrorReport(text)?.let(hostFiles::share) }
+            }) else null,
+            onCopy = { text -> clipboard.setText(androidx.compose.ui.text.AnnotatedString(text)) },
+            onDismiss = { falseErrorReport = null },
+        )
+    }
     val pluginNavigator = LocalPluginNavigator.current
     val pluginFileOpener = LocalPluginFileOpener.current
-    // Gradle compatibility mode: non-null only for a project imported from Gradle. Drives the top-bar compat
-    // chip + the details banner below the toolbar; the chip re-opens a dismissed banner. `compatEpoch` re-keys
+    // Compatibility mode: non-null only for a project whose model a foreign build system's files own (Gradle,
+    // Amper, a plugin's importer). Drives the top-bar compat chip + the details banner below the toolbar; the
+    // chip toggles the banner. `compatEpoch` re-keys
     // the disk read so a convert/revert (which drops/re-adds the marker without changing rootPath) refreshes it
     // — otherwise the cached non-null value would leave a ghost banner/chip after converting.
     var compatEpoch by remember(project.rootPath) { mutableStateOf(0) }
@@ -124,13 +163,29 @@ internal fun EditorCenter(
     var compatInfo by remember(project.rootPath) { mutableStateOf<UiCompatibilityInfo?>(null) }
     var compatLoaded by remember(project.rootPath) { mutableStateOf(false) }
     var showCompatBanner by remember(project.rootPath) { mutableStateOf(false) }
+    // Closed by the user for this project: then only the top bar's chip shows the mode (it toggles the banner),
+    // not even the one-line notice. A project shared with Android Studio over git stays in compatibility mode
+    // for good, and the row was in its way on every open (#1752). Remembered with the notes the user saw, so a
+    // sync that reads something new brings the notice back, as does a build file changed since the last sync.
+    var compatHidden by remember(project.rootPath) { mutableStateOf(false) }
+    val compatHiddenKey = remember(project.rootPath) { "gradleCompat.hidden." + project.rootPath.hashCode().toUInt().toString(16) }
+    fun compatSeen(info: UiCompatibilityInfo) = info.notes.joinToString("\n").hashCode().toString()
     LaunchedEffect(project.rootPath, compatEpoch) {
-        val info = withContext(Dispatchers.Default) { state.backend.projects.compatibilityInfo() }
+        val (info, hiddenFor) = withContext(Dispatchers.Default) {
+            state.backend.projects.compatibilityInfo() to state.backend.settings.preference(compatHiddenKey)
+        }
         compatInfo = info
+        compatHidden = info != null && !info.syncNeeded && hiddenFor == compatSeen(info)
         if (!compatLoaded) {
-            showCompatBanner = info != null
+            showCompatBanner = info != null && !compatHidden
             compatLoaded = true
         }
+    }
+    fun hideCompatBanner() {
+        showCompatBanner = false
+        val info = compatInfo ?: return
+        compatHidden = true
+        depsScope.launch(Dispatchers.Default) { state.backend.settings.setPreference(compatHiddenKey, compatSeen(info)) }
     }
     var showConvertDialog by remember(project.rootPath) { mutableStateOf(false) }
     // A project adopted from a folder nothing recognized (a clone). Read once per project: the marker only
@@ -172,10 +227,18 @@ internal fun EditorCenter(
     // (derived from the run-task ids), so a non-Android project leaves it null and the chip is hidden. A
     // `variantEpoch` bump recomputes the label + re-analyzes open files after a switch.
     var variantEpoch by remember { mutableStateOf(0) }
-    val variantModule = remember(project.name, variantEpoch) {
-        state.backend.build.runTasks().firstNotNullOfOrNull { t ->
-            listOf("androidRun:", "assemble:", "bundle:").firstOrNull { t.id.startsWith(it) }
-                ?.let { p -> t.id.removePrefix(p).substringBefore(":") }
+    // Off the main thread: runTasks() looks for runnable mains, and while the index is still building (exactly
+    // when the editor first opens) that is a direct scan of every source file that also waits on the Kotlin
+    // parser lock the indexer holds. Read in composition it froze the UI: a Play ANR on 3.39.0
+    // (KotlinMainScan.parse under EditorCenter). The chip appears once the answer lands.
+    val variantModule by produceState<String?>(null, project.name, variantEpoch) {
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                state.backend.build.runTasks().firstNotNullOfOrNull { t ->
+                    listOf("androidRun:", "assemble:", "bundle:").firstOrNull { t.id.startsWith(it) }
+                        ?.let { p -> t.id.removePrefix(p).substringBefore(":") }
+                }
+            }.getOrNull()
         }
     }
     val activeVariant = remember(project.name, variantEpoch, variantModule) {
@@ -191,10 +254,24 @@ internal fun EditorCenter(
     // drawer (the desktop uses the right activity rail instead); the compact branch of EditorTopBar renders it.
     UiPluginHost.ensureLoaded()
     val rightPrimary = ToolWindowRegistry.forAnchor(ToolWindowAnchor.RIGHT).firstOrNull()
-    Box(modifier) {
-        Column(Modifier.fillMaxSize().background(Ide.colors.editorBg)) {
+    val claudeLink = dev.ide.ui.components.rememberClaudeLinkState(state.backend)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    var topInWindow by remember { mutableStateOf(0.dp) }
+    Box(
+        modifier.onGloballyPositioned { topInWindow = with(density) { it.positionInWindow().y.toDp() } },
+    ) {
+        // Zen mode hid the status bar, and a swipe in from the top shows it again floating over the window, on top of
+        // the tabs strip and its controls. The strip moves down for as long as it is there.
+        // Only what the window does not already give: with the bar back for good (the app resumed in zen mode) the
+        // root pads for it and this view starts below it, so it adds nothing; over a transient bar it starts at 0.
+        val barPad by androidx.compose.animation.core.animateDpAsState(
+            if (state.zenMode) (transientStatusBarHeight() - topInWindow).coerceAtLeast(0.dp) else 0.dp,
+            tween(Motion.BASE, easing = Motion.quiet),
+            label = "zenStatusBar",
+        )
+        Column(Modifier.fillMaxSize().background(Ide.colors.editorBg).padding(top = barPad)) {
             // Zen mode drops the bar; the tabs strip carries its way out.
-            if (!state.zenMode) EditorTopBar(
+            ChromeSlide(!state.zenMode) { EditorTopBar(
                 projectName = project.name,
                 indexStatus = indexStatus,
                 onToggleNav = { state.toggleLeftSidebar() },
@@ -223,10 +300,12 @@ internal fun EditorCenter(
                 onFind = { if (active != null) findEpoch++ },
                 onReformat = { if (active != null) formatEpoch++ },
                 onOptimizeImports = { if (active != null) optimizeImportsEpoch++ },
+                onLocalHistory = if (active != null && !active.readOnly) ({ state.localHistoryOpen = true }) else null,
                 onToggleConsole = { state.consoleOpen = !state.consoleOpen },
                 consoleOpen = state.consoleOpen,
                 rightToolIconId = rightPrimary?.iconId,
-                rightToolTitle = rightPrimary?.title ?: "",
+                rightToolTitle = rightPrimary?.title?.let { LocalBackendText.current.tr(it) } ?: "",
+                rightToolBusy = rightPrimary?.busy?.invoke(state.backend) == true,
                 rightToolOpen = state.selectedRightPanel != null,
                 onToggleRightTool = { rightPrimary?.let { state.toggleRightPanel(it.id) } },
                 rightToolInBar = !state.rightStripeVisible,
@@ -237,7 +316,7 @@ internal fun EditorCenter(
                 onPreview = { active?.let { it.viewMode = EditorViewMode.Preview } },
                 onIndexClick = { state.indexDetailOpen = true },
                 compatibilityMode = compatInfo != null,
-                onCompatClick = { showCompatBanner = true },
+                onCompatClick = { if (showCompatBanner) hideCompatBanner() else showCompatBanner = true },
                 pluginActions = toolbarActions,
                 onPluginAction = { id ->
                     depsScope.launch {
@@ -253,11 +332,18 @@ internal fun EditorCenter(
                 },
                 compact = compact,
                 onZenMode = { state.setZen(true) },
-            )
+                claudeLink = claudeLink.status,
+                onUseWithClaude = if (claudeLink.available) {
+                    { pluginNavigator(dev.ide.ui.backend.AgentService.SCREEN_USE_WITH_CLAUDE) }
+                } else null,
+            ) }
             // Everything under the top bar: the editor proper. A wide layout lays it out between its tool-window
             // stripes and panes (via [frame]) so the bar spans the whole window above them, IntelliJ-style.
             val editorBody: @Composable () -> Unit = {
                 Column(Modifier.fillMaxSize().background(Ide.colors.editorBg)) {
+                    // A running lesson's task banner: under the top bar, above the notices and the file tabs.
+                    LocalLessonBanner.current?.invoke()
+                    LocalProjectNotice.current?.invoke()
                     DepsProgressBar(depsState) { depsScope.launch { state.backend.deps.retryDependencyResolution() } }
                     // Hoisted so the notice strip can report the count and the banner can render the cards from the
                     // same state; two holders would disagree about which warnings had been dismissed.
@@ -269,12 +355,13 @@ internal fun EditorCenter(
                     // The three that are a single sentence live in the strip; the three that need a card of their own
                     // contribute a summary line whose action reveals that card, so at most one card is ever open.
                     val notices = buildList {
-                        if (compatInfo != null && !showCompatBanner) {
+                        val compat = compatInfo
+                        if (compat != null && !showCompatBanner && !compatHidden) {
                             add(
                                 EditorNotice(
                                     id = "gradle-compat",
                                     level = NoticeLevel.Warning,
-                                    summary = stringResource(Res.string.gradle_mode_title),
+                                    summary = stringResource(Res.string.gradle_mode_title, compat.buildSystem),
                                     actionLabel = stringResource(Res.string.show_details),
                                     onAction = { showCompatBanner = true },
                                 ),
@@ -310,6 +397,7 @@ internal fun EditorCenter(
                         active?.let { file ->
                             staleOnDiskNotice(state, file)?.let(::add)
                             kotlinNotConfiguredNotice(state, file)?.let(::add)
+                            missingLibrariesNotice(state, file)?.let(::add)
                             readOnlyNotice(state, file)?.let(::add)
                             largeFileNotice(file)?.let(::add)
                         }
@@ -321,7 +409,7 @@ internal fun EditorCenter(
                             info = info,
                             visible = showCompatBanner,
                             compact = compact,
-                            onDismiss = { showCompatBanner = false },
+                            onDismiss = { hideCompatBanner() },
                             onConvert = { showConvertDialog = true },
                             // Re-read the notes (and the multiplatform target) the sync just rewrote.
                             onSynced = { compatEpoch++ },
@@ -354,18 +442,25 @@ internal fun EditorCenter(
                     TabsStrip(
                         openFiles = state.openFiles,
                         activeIndex = state.activeIndex,
-                        onSelect = { state.activeIndex = it },
+                        onSelect = { state.selectTab(it) },
                         onClose = { state.close(it) },
                         onCloseOthers = { state.closeOthers(it) },
                         onCloseToRight = { state.closeToRight(it) },
                         onCloseToLeft = { state.closeToLeft(it) },
                         onCloseAll = { state.closeAll() },
                         backend = state.backend,
-                        trailing = if (state.zenMode) ({ ZenExitButton { state.setZen(false) } }) else null,
+                        trailing = if (state.zenMode) ({
+                            // The breadcrumb row went with the rest of the chrome; its view switch stays, so a tab
+                            // can still change between code, blocks and preview.
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (active != null) ActiveViewModeToggle(state, active, hasPreview)
+                                ZenExitButton { state.setZen(false) }
+                            }
+                        }) else null,
                     )
                     if (active != null) {
                         EditorDaemonEffect(state, active, indexStatus) { hasPreview = it }
-                        if (!state.zenMode) BreadcrumbBar(state, active, hasPreview)
+                        ChromeSlide(!state.zenMode) { BreadcrumbBar(state, active, hasPreview) }
                         // The code editor and the preview, each as a Modifier-parameterized slot, so the single-pane modes
                         // and the Split layout can place the SAME surfaces without duplicating their (long) wiring.
                         // The editor is covered when an app-level overlay sits on top of it: the command palette or a
@@ -399,12 +494,16 @@ internal fun EditorCenter(
                                 wordWrap = state.wordWrapEnabled,
                                 wrapIndent = state.wrapIndentEnabled,
                                 horizontalScrollbar = state.horizontalScrollbarEnabled,
+                                scrollGutter = state.scrollGutterEnabled,
+                                inlineBlame = state.inlineBlameEnabled,
                                 fontLigatures = state.fontLigaturesEnabled,
+                                caretStyle = CaretStyle.fromId(state.caretStyle),
                                 // Tapping a @Preview gutter icon switches this tab to the Preview surface, rendering that
                                 // specific composable. The editor tools (incl. the Code/Blocks/Preview switch) are pinned
                                 // to the breadcrumb row, so they're already visible — making the view change easy to undo.
                                 onPreview = { fn ->
                                     active.previewTarget = fn
+                                    if (active.viewMode != EditorViewMode.Preview) state.countViewMode(active.path, EditorViewMode.Preview)
                                     active.viewMode = EditorViewMode.Preview
                                 },
                                 // A plugin editor action goes through the same dispatcher as the toolbar's, so its
@@ -424,7 +523,28 @@ internal fun EditorCenter(
                                         actionId.startsWith(RunGutter.ACTION_PREFIX) -> actionId.removePrefix(RunGutter.ACTION_PREFIX)
                                         else -> null
                                     }
-                                    if (runTask != null) state.startRun(RunGutter.option(runTask))
+                                    val falseError = dev.ide.ui.backend.FalseErrorReportAction.parse(actionId)
+                                    if (falseError != null) {
+                                        falseErrorReport = FalseErrorReportState.Building
+                                        val built = runCatching {
+                                            state.backend.diagnostics.falseErrorReport(
+                                                active.path, active.session.doc.text, selStart, selEnd, falseError.second, falseError.first,
+                                            )
+                                        }.getOrNull()
+                                        // Closed while it was building: leave it closed.
+                                        if (falseErrorReport != null) {
+                                            falseErrorReport = built?.let { FalseErrorReportState.Ready(it) } ?: FalseErrorReportState.Failed
+                                        }
+                                    } else if (runTask != null) {
+                                        // A plugin's run mark names a task its provider lists: run it under
+                                        // the provider's label. Looked up only then, and off the main thread,
+                                        // because listing tasks scans sources.
+                                        val option = RunGutter.option(runTask)
+                                        val listed = if (!RunGutter.isUnnamed(option)) null else withContext(Dispatchers.Default) {
+                                            runCatching { state.backend.build.runTasks().firstOrNull { it.id == runTask } }.getOrNull()
+                                        }
+                                        state.startRun(listed ?: option)
+                                    }
                                     else state.dispatchAction(
                                         actionId,
                                         UiActionContext(
@@ -456,15 +576,6 @@ internal fun EditorCenter(
                                     modifier = mod,
                                 )
 
-                                isLayoutPreviewable(active.path) -> LayoutPreviewPane(
-                                    path = active.path,
-                                    text = active.text,
-                                    backend = state.backend,
-                                    session = active.session,
-                                    modifier = mod,
-                                    onOpenFile = { file, line -> state.openAtLine(file, line, 1) },
-                                )
-
                                 isPreviewable(active.path) -> ResourcePreviewPane(
                                     path = active.path,
                                     text = active.text,
@@ -472,9 +583,9 @@ internal fun EditorCenter(
                                     modifier = mod,
                                 )
 
-                                // A plugin's own pane, for a file kind the four built-ins do not cover (a game
-                                // scene, a shader, a diagram). Consulted AFTER them on purpose: a plugin cannot take
-                                // `.xml` away from the layout preview by claiming it.
+                                // A plugin's own pane, for a file kind the built-ins do not cover: a game scene, a
+                                // shader, and the Android layout editor (itself a plugin). Consulted AFTER the
+                                // built-ins on purpose, so a plugin cannot take a drawable or Markdown away from them.
                                 pluginPreview != null -> PluginPreviewPane(
                                     preview = pluginPreview,
                                     path = active.path,
@@ -484,6 +595,8 @@ internal fun EditorCenter(
                                     onOpenFile = pluginFileOpener,
                                     onOpenScreen = pluginNavigator,
                                     modifier = mod,
+                                    session = active.session,
+                                    split = split,
                                 )
 
                                 else -> ComposePreviewPane(
@@ -500,7 +613,7 @@ internal fun EditorCenter(
                         when (active.viewMode) {
                             // Guard: only render blocks while the `blocks` plugin is enabled; otherwise fall through to
                             // the code surface (the toggle omits Blocks when disabled, so this is defence-in-depth).
-                            EditorViewMode.Blocks -> if (state.blocksEnabled) BlockEditor(
+                            EditorViewMode.Blocks -> if (state.blocksEnabled && state.blocksFit(active.session.doc.chars.length)) BlockEditor(
                                 path = active.path,
                                 session = active.session,
                                 backend = state.backend,
@@ -554,8 +667,21 @@ internal fun EditorCenter(
     }
 }
 
-/** Zen mode's way out, at the end of the tabs strip: clear of the screen edge's back-gesture zone, which would
- *  otherwise take the tap once the system bars are hidden. */
+/**
+ * Slides a piece of editor chrome (the top bar, the breadcrumb row) away and back as zen mode turns on and off,
+ * so the editor grows into its room instead of the whole screen jumping.
+ */
+@Composable
+private fun ColumnScope.ChromeSlide(visible: Boolean, content: @Composable () -> Unit) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = expandVertically(tween(Motion.BASE, easing = Motion.quiet)) + fadeIn(tween(Motion.BASE, easing = Motion.soft)),
+        exit = shrinkVertically(tween(Motion.BASE, easing = Motion.quiet)) + fadeOut(tween(Motion.FAST, easing = Motion.soft)),
+    ) { content() }
+}
+
+/** Zen mode's way out, at the end of the tabs strip. It opts out of the screen edge's back-gesture zone, which
+ *  would otherwise take the tap once the system bars are hidden, instead of being inset clear of it (an empty strip). */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ZenExitButton(onExit: () -> Unit) {
@@ -565,7 +691,7 @@ private fun ZenExitButton(onExit: () -> Unit) {
         tooltip = { PlainTooltip { Text(label, style = MaterialTheme.typography.labelMedium) } },
         state = rememberTooltipState(),
         enableUserInput = !touchInput,
-        modifier = Modifier.windowInsetsPadding(WindowInsets.systemGestures.only(WindowInsetsSides.End)).padding(end = 6.dp),
+        modifier = Modifier.excludeSystemGestures().padding(end = 6.dp),
     ) {
         IconButtonCa(CaIcons.collapse, label, onExit, boxSize = 30, iconSize = 16)
     }
@@ -645,27 +771,41 @@ private fun EditorDaemonEffect(
         }
     }
     daemon.onCodeFolds = { folds ->
-        active.session.applyCodeFolds(folds.map {
-            FoldRegion(
-                it.startOffset,
-                it.endOffset,
-                it.placeholder,
-                it.kind,
-                it.collapsedByDefault
-            )
-        })
+        val session = active.session
+        val profile = session.language.profile
+        // An indentation language with no backend folding still folds: by indentation, computed here from the
+        // buffer. A backend that does answer (a language server's folding ranges) wins.
+        val regions = if (
+            folds.isEmpty() && profile.syntax == dev.ide.ui.ext.SyntaxFamily.INDENT_BLOCK &&
+            state.codeFoldingEnabled && !session.doc.isLarge()
+        ) {
+            dev.ide.ui.editor.core.indentBlockFolds(session.doc.chars, profile)
+        } else {
+            folds.map {
+                FoldRegion(
+                    it.startOffset,
+                    it.endOffset,
+                    it.placeholder,
+                    it.kind,
+                    it.collapsedByDefault
+                )
+            }
+        }
+        session.applyCodeFolds(regions)
     }
     daemon.onComposePreviews =
         { active.session.applyComposePreviews(it); onHasPreview(it.isNotEmpty()) }
     daemon.onDecorations = { active.session.applyDecorations(it.ranges, it.gutter, it.inlays) }
     daemon.appliesTo = { pass ->
         when (pass) {
-            // Semantic coloring + folding are Java/Kotlin; @Preview markers are Kotlin-only; diagnostics + inlay
-            // apply to every backend (they no-op for languages that don't provide them).
-            DaemonPass.SEMANTIC, DaemonPass.FOLDS ->
-                active.path.endsWith(".java") || active.path.endsWith(".kt") || active.path.endsWith(
-                    ".kts"
-                )
+            // Semantic coloring is asked of every file's backend: Java and Kotlin have highlighters, and so do XML
+            // and a plugin's language (the NDK plugin's C/C++), which this gate used to shut out by extension. A
+            // backend with no highlighter answers empty at once, so the pass costs nothing for plain text.
+            DaemonPass.SEMANTIC -> true
+            // Folding likewise: XML and a plugin's language (a language server's folding ranges) have folds of
+            // their own, and a backend without a folding service answers empty at once. @Preview markers are
+            // Kotlin-only; diagnostics + inlay apply to every backend (they no-op where not provided).
+            DaemonPass.FOLDS -> true
 
             DaemonPass.PREVIEWS -> active.path.endsWith(".kt") || active.path.endsWith(".kts")
             else -> true
@@ -675,8 +815,14 @@ private fun EditorDaemonEffect(
     LaunchedEffect(
         active.path, active.session.textRevision,
         state.inlayHintsEnabled, state.semanticHighlightingEnabled, state.codeFoldingEnabled,
-        state.analyzeOnTheFly, state.reparseDelayMs, state.analysisEpoch,
+        state.analyzeOnTheFly, state.reparseDelayMs, state.analysisEpoch, active.session.engineSyncHeld,
     ) {
+        // An in-place rename holds the engine's view of this buffer at its pre-rename text (see
+        // EditorSession.engineSyncHeld): stop any run that would push it, and run again once released.
+        if (active.session.engineSyncHeld) {
+            daemon.close()
+            return@LaunchedEffect
+        }
         // Apply the user's editor/analysis prefs (Settings) to the daemon before each run. Above the large-file
         // threshold the four heavy passes are forced off regardless of the prefs: parsing + resolving a very
         // large file builds an AST and symbol index many times the source size, which OOMs a low-heap device
@@ -690,7 +836,7 @@ private fun EditorDaemonEffect(
         daemon.autoReparseDelayMs = state.reparseDelayMs
         // The document is an immutable snapshot; its text is materialized only if this run survives the delay.
         val doc = active.session.doc
-        daemon.restart { doc.text }
+        daemon.restart { doc.awaitText() }
     }
     // Re-run the daemon when the workspace index finishes building. A file opened (e.g. a restored tab) while
     // the index is still building is analyzed against an incomplete classpath/symbol index and can show stale
@@ -702,9 +848,9 @@ private fun EditorDaemonEffect(
     // was edited and may report on any other, so nothing else would bring its results into an open tab.
     LaunchedEffect(daemon) {
         state.backend.editor.diagnosticsInvalidated.collect { paths ->
-            if (active.path in paths) {
+            if (active.path in paths && !active.session.engineSyncHeld) {
                 val doc = active.session.doc
-                daemon.restart { doc.text }
+                daemon.restart { doc.awaitText() }
             }
         }
     }
@@ -712,9 +858,9 @@ private fun EditorDaemonEffect(
     LaunchedEffect(active.path, indexStatus.building) {
         val prev = wasIndexing
         wasIndexing = indexStatus.building
-        if (prev == true && !indexStatus.building) {
+        if (prev == true && !indexStatus.building && !active.session.engineSyncHeld) {
             val doc = active.session.doc
-            daemon.restart { doc.text }
+            daemon.restart { doc.awaitText() }
         }
     }
 }

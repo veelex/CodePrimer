@@ -2,6 +2,7 @@
 
 package dev.ide.ui.screens
 
+import dev.ide.ui.distinctKeys
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -292,6 +293,9 @@ fun ModuleConfigScreen(
         val twoPane = maxWidth >= MODULES_TWO_PANE_BREAKPOINT
         // Two panes always show a module; a phone shows the list until one is picked.
         val shown = selected ?: if (twoPane) list.modules.firstOrNull()?.name else null
+        // The module two panes open by default is as much on screen as one the user picked, so it stays open when
+        // the window narrows to one pane (a phone rotated to portrait went back to the bare list).
+        LaunchedEffect(twoPane, shown) { if (twoPane && selected == null && shown != null) selected = shown }
         PlatformBackHandler(enabled = !twoPane && selected != null) { selected = null }
 
         val detail: @Composable (String, (() -> Unit)?) -> Unit = { name, back ->
@@ -396,7 +400,7 @@ private fun ListPaneHeader(onBack: () -> Unit, onNewModule: (() -> Unit)?) {
         Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        IconButton(onClick = onBack) { Icon(CaIcons.chevronLeft, stringResource(Res.string.back)) }
+        IconButton(onClick = onBack) { Icon(CaIcons.arrowLeft, stringResource(Res.string.back)) }
         Text(
             stringResource(Res.string.modcfg_title_modules), color = MaterialTheme.colorScheme.onSurface,
             style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -572,7 +576,7 @@ private fun ModuleDetailHeader(
             .padding(start = if (onBack != null) 4.dp else gutter, end = (gutter - 12.dp).coerceAtLeast(4.dp), top = 12.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (onBack != null) IconButton(onClick = onBack) { Icon(CaIcons.chevronLeft, stringResource(Res.string.back)) }
+        if (onBack != null) IconButton(onClick = onBack) { Icon(CaIcons.arrowLeft, stringResource(Res.string.back)) }
         ModuleTypeTile(typeDisplay, 44.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(name, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -981,7 +985,7 @@ private fun NewModuleDialog(
 
                 Text(stringResource(Res.string.modcfg_new_module), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(12.dp))
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { distinctKeys {
                     item("name") {
                         OutlinedTextField(
                             value = name,
@@ -1028,7 +1032,7 @@ private fun NewModuleDialog(
                         }
                     }
                     itemsKeyed(forms, key = { it.table }) { form -> FacetPanel(form, codeFont, twoColumn = false) }
-                }
+                } }
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Spacer(Modifier.weight(1f))
@@ -1225,9 +1229,10 @@ private fun JavaLevelPicker(levels: List<String>, selected: String, onSelect: (S
                 selected = lvl == selected,
                 onClick = { onSelect(lvl) },
                 shape = SegmentedButtonDefaults.itemShape(i, levels.size),
-                // No check mark: four "Java NN" segments with one have to fit a 360dp phone.
+                // No check mark, and only the number: the field is already labelled "Java version", and four
+                // "Java NN" segments ellipsized to "Java ..." on a phone, hiding the one thing that differs.
                 icon = {},
-                label = { Text(prettyLevel(lvl), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                label = { Text(levelNumber(lvl), maxLines = 1, softWrap = false) },
             )
         }
     }
@@ -1873,3 +1878,6 @@ private fun rowTitle(row: SnapshotStateList<FieldState>, index: Int): String {
 }
 
 private fun prettyLevel(enumName: String): String = enumName.replace("JAVA_", "Java ")
+
+/** Just the release number of a level (`JAVA_17` is "17"), for places already labelled as the Java version. */
+private fun levelNumber(enumName: String): String = enumName.removePrefix("JAVA_").replace('_', '.')

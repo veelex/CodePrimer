@@ -59,6 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * stdin, and the run-sandbox [permissionRequest] prompts stream over the same channel (Phase 4).
  */
 class RemoteBuildRunner(context: Context, private val services: IdeServices) : BuildRunner {
+
     private val log = Log.logger("ide.daemon")
     private val appContext = context.applicationContext
     private val workspaceRoot = services.workspaceRoot.toString()
@@ -163,6 +164,13 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
             noteActivity()
             _buildState.update { it.copy(log = it.log + line(msg)) }
         },
+        onLogLine = { msg, level, task, timeLabel, timestampMs ->
+            noteActivity()
+            val row = BuildLogLine(
+                msg, UiLogLevel.entries.getOrElse(level) { UiLogLevel.Info }, task.ifEmpty { null }, timeLabel, timestampMs,
+            )
+            _buildState.update { it.copy(log = it.log + row) }
+        },
         onDiagnostic = { severity, message, kind, source, file, lineNo, column, detail, task ->
             noteActivity()
             _buildState.update {
@@ -198,12 +206,23 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
         onPermission = { reqId, category, detail ->
             _permissionRequest.value = if (reqId < 0) null else UiPermissionRequest(reqId, category, detail)
         },
-        onLaunchPackage = { pkg ->
+        onLaunchPackage = { pkg, extras ->
             // The daemon installed the APK in :build; launch it here in the UI process (it has a foreground
             // activity, so the activity launch isn't blocked) and surface the outcome in the build console.
             // Held while a full-screen ad is up, so the app doesn't open under it.
             if (pkg.isNotEmpty()) dev.ide.android.FullScreenAdGate.runWhenClear {
-                dev.ide.android.ApkLauncher.launch(appContext, pkg) { msg -> _buildState.update { it.copy(log = it.log + line(msg)) } }
+                dev.ide.android.ApkLauncher.launch(appContext, pkg, extras) { msg -> _buildState.update { it.copy(log = it.log + line(msg)) } }
+            }
+        },
+        onLaunchPluginSandbox = { path ->
+            // The daemon built the plugin; the sandbox is started from this process, which has the visible activity.
+            val sandbox = dev.ide.android.plugins.AndroidPluginSandbox.current
+            // Off the binder thread: reloading a running sandbox waits on it for seconds, and the daemon's other
+            // callbacks queue behind this one until it returns.
+            if (path.isNotEmpty() && sandbox != null) scope.launch(Dispatchers.IO) {
+                runCatching {
+                    sandbox.launch(java.nio.file.Paths.get(path)) { msg -> _buildState.update { it.copy(log = it.log + line(msg)) } }
+                }
             }
         },
         onInstallConfirm = { confirm ->
@@ -214,6 +233,9 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
         // App-log deltas are no longer streamed from the daemon — the UI channel is fed directly by the sink and
         // read via `services` above (BuildDaemonClient's onAppLog/onAppLogState default to no-ops).
         onConnected = ::onDaemonConnected,
+        // Without this a bound-but-disconnected client kept `connected` true, so a Run sent its `open` into a null
+        // binder (dropped) and waited for a reply nobody would send. Not connected, it binds and drives on connect.
+        onDisconnected = { connected = false },
         onDeath = { pid ->
             var failedBuild = false
             _buildState.update {
@@ -225,15 +247,34 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
                 }
             }
             connected = false // the binding auto-restarts the service; onConnected re-drives any pending build
+            // An installed plugin it died in is turned off, or every build would die the same way.
+            DaemonCrashNote.takePluginBlame(appContext)?.let { plugin ->
+                runCatching { pluginCrashHandler?.invoke(plugin) }
+                // The restarted build process reads the disabled set afresh, so the next Run is already without it.
+                if (failedBuild) _buildState.update {
+                    it.copy(
+                        log = it.log + line(
+                            "The build process crashed in the plugin ${plugin.name} ${plugin.version}. It was turned " +
+                                "off; press Run to build without it.",
+                        ),
+                    )
+                }
+            }
             if (failedBuild) explainDeath(pid)
         },
     )
 
     init {
-        // Bind eagerly when the project opens, so the daemon is up before the first build. A low-memory device
-        // binds on the first Run instead: an idle :build process is a whole second runtime the system would
-        // otherwise have to find room for while the user is only editing.
-        if (!DeviceMemory.isLow) client.bind {}
+        // Bind eagerly when the project opens, so the daemon is up before the first build. Two cases bind on the
+        // first Run instead:
+        //  - a low-memory device: an idle :build process is a whole second runtime the system would otherwise
+        //    have to find room for while the user is only editing;
+        //  - an APK ART has not compiled yet (just updated, or no room to compile): starting :build then means
+        //    verifying ~200 MB of dex on its main thread, at the same moment this process is doing the same
+        //    for the project open. That start is an ANR on slow phones (Play: "Executing service").
+        val compiled = ArtCompiledCode.present(appContext)
+        if (!DeviceMemory.isLow && compiled) client.bind {}
+        else log.info("ui: build daemon deferred to the first Run (lowMemory=${DeviceMemory.isLow}, compiled=$compiled)")
     }
 
     /**
@@ -307,10 +348,13 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
         // status will ever stream back; resolve the optimistic Running locally so Stop visibly stops and the
         // next Run isn't blocked by the run-conflict gate. A real in-flight build (steps present) terminates
         // through the daemon's own Stopped/Failed delta instead.
+        // Either way it reads as stopped: the daemon's terminal Failed arrives as a copy of this state, flag kept.
         _buildState.update {
-            if (it.status == RunStatus.Running && it.steps.isEmpty()) {
-                it.copy(status = RunStatus.Failed, log = it.log + line("Stopped."))
-            } else it
+            when {
+                it.status != RunStatus.Running -> it
+                it.steps.isEmpty() -> it.copy(status = RunStatus.Failed, stopped = true, log = it.log + line("Stopped."))
+                else -> it.copy(stopped = true)
+            }
         }
     }
 
@@ -353,11 +397,22 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
         noteActivity()
         // Not bound yet (a low-memory device defers the bind to the first Run): binding now connects, and
         // onDaemonConnected drives the pending build.
-        if (!client.isBound) client.bind {}
+        if (connected && !client.hasDaemon) {
+            // `connected` outlived the binder: the open below would go nowhere. Take the not-connected path and
+            // bind afresh; onDaemonConnected drives the pending build once the new connection is up.
+            connected = false
+            log.warn("ui: build daemon binder is gone while marked connected; rebinding before the build")
+            client.rebind {}
+        } else if (!client.isBound) client.bind {}
         // Pass the current model revision: if the UI committed a config change (e.g. minifyEnabled) since the
         // daemon last opened, this differs and the daemon reloads module.toml before building — otherwise the
         // build would run against the daemon's stale, frozen-at-first-open model.
-        if (connected) runCatching { client.open(workspaceRoot, services.modelGeneration, id) } // → daemon onOpened → runs `pending`
+        // → daemon onOpened → runs `pending`. Off the caller's thread (the Run tap, on main): `open` is oneway, but
+        // a oneway call still blocks while the daemon's async binder buffer is full (Play ANR, 3.38.0).
+        if (connected) {
+            val generation = services.modelGeneration
+            scope.launch(Dispatchers.IO) { runCatching { client.open(workspaceRoot, generation, id) } }
+        }
         armWatchdog()
     }
 
@@ -374,6 +429,13 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
                 if (st.status != RunStatus.Running || st.steps.isNotEmpty()) return@launch
                 if (System.currentTimeMillis() - lastActivityMs > WATCHDOG_SILENCE_MS) {
                     synchronized(pendingLock) { pending = null }
+                    // Press Run again must reach a live daemon, not the one that just went silent. A hung process
+                    // (an open that never returns holds its lock for good) keeps serving the same dead service, so
+                    // it is killed and the system restarts it for the binding still held. When it cannot be killed
+                    // (no pid known), reconnect to a fresh service instead.
+                    connected = false
+                    log.warn("ui: build daemon silent for ${WATCHDOG_SILENCE_MS / 1000}s before the first step; restarting it")
+                    if (!client.killDaemon()) client.rebind {}
                     _buildState.update {
                         if (it.status == RunStatus.Running && it.steps.isEmpty()) {
                             it.copy(
@@ -425,23 +487,27 @@ class RemoteBuildRunner(context: Context, private val services: IdeServices) : B
         return copy(steps = next)
     }
 
-    private companion object {
-        const val CONSOLE_CHUNK_MAX = 8192
-        const val CONSOLE_TRANSCRIPT_MAX = 1_000_000
+    companion object {
+        /** Set by the UI process: turns off an installed plugin the build process died in. */
+        @Volatile
+        var pluginCrashHandler: ((dev.ide.core.plugins.PluginCrashGuard.Blamed) -> Unit)? = null
+
+        private const val CONSOLE_CHUNK_MAX = 8192
+        private const val CONSOLE_TRANSCRIPT_MAX = 1_000_000
 
         // Handshake watchdog: how often to check, and how long the daemon may stay silent before the first
         // step arrives. Generous — a cold daemon open (model load + engine init, no index) is well under
         // this even on a slow phone, and the daemon logs "loading project…" at open start, resetting the clock.
-        const val WATCHDOG_POLL_MS = 15_000L
-        const val WATCHDOG_SILENCE_MS = 120_000L
+        private const val WATCHDOG_POLL_MS = 15_000L
+        private const val WATCHDOG_SILENCE_MS = 120_000L
 
         // The OS files a dead process's exit record a moment after its binder dies: poll for it this often, this
         // many times (about 3s) before giving up.
-        const val DEATH_RECORD_POLL_MS = 250L
-        const val DEATH_RECORD_POLLS = 12
+        private const val DEATH_RECORD_POLL_MS = 250L
+        private const val DEATH_RECORD_POLLS = 12
 
         // How far before the OS's death timestamp the daemon's own crash note may be written and still belong
         // to that death (the note is written first, and the two clocks are read at different moments).
-        const val CRASH_NOTE_SLACK_MS = 30_000L
+        private const val CRASH_NOTE_SLACK_MS = 30_000L
     }
 }

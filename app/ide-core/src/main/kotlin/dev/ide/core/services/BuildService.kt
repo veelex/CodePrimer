@@ -8,6 +8,7 @@ import dev.ide.android.support.tools.AndroidSdk
 import dev.ide.android.support.tools.DebugKeystore
 import dev.ide.android.support.tools.SigningConfig
 import dev.ide.build.BUILD_PLUGIN_EP
+import dev.ide.build.ANDROID_RUN_PARTICIPANT_EP
 import dev.ide.build.BUILD_SYSTEM_EP
 import dev.ide.build.BuildContext
 import dev.ide.build.BuildControl
@@ -212,6 +213,8 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                 it
             )
         }
+            // No keystore of its own: on a device, the user's own debug key (see DeviceDebugSigning).
+            ?: ctx.androidTools?.let { DeviceDebugSigning.choose(it, module, buildType) }
     }
 
     /** The installed platform `android.jar` for a compileSdk, from the `android-<level>` SDK the IDE registers
@@ -272,6 +275,19 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                     }
                 },
                 platformFor = platformJarFor,
+                // Libraries we dexed and published ahead of time (signed, one file per library version), so a new
+                // project's first build downloads its Compose/AndroidX dex instead of dexing ~70 jars on the phone.
+                // The jars the IDE adds to every user app itself (no Maven coordinate) come pre-dexed in the APK;
+                // everything else is looked up in the repository.
+                dexPack = dev.ide.android.support.pack.DexPackSource.chain(
+                    dev.ide.android.support.pack.BundledDex(
+                        listOfNotNull(
+                            BundledKotlinStdlib.jar()?.let { j -> t.predexedJars["kotlin-stdlib"]?.let { j to it } },
+                            t.appLogRuntimeJar?.let { j -> t.predexedJars["applog-runtime"]?.let { j to it } },
+                        ).toMap(),
+                    ),
+                    dev.ide.android.support.pack.DexRepository.at(t.dexPackUrl),
+                ),
             )
         }
         val installed = BundledAndroidToolchain.installed()
@@ -294,8 +310,9 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
         // No SDK on this machine: the desktop app's own android.jar + aapt2, with D8 and apksigner in-process
         // (the desktop launcher bundles both libraries), so a fresh install builds an APK with nothing to set up.
         val bundled = BundledAndroidToolchain.bundled() ?: return@lazy null
-        val signing =
-            DebugKeystore.getOrCreate(ctx.store.rootPath.resolve(".platform/debug.ks"), bundled.keytool)
+        val signing = BundledAndroidToolchain.debugKeystore()
+            ?.let { SigningConfig(it, DebugKeystore.STORE_PASS, DebugKeystore.KEY_ALIAS, DebugKeystore.KEY_PASS) }
+            ?: DebugKeystore.getOrCreate(ctx.store.rootPath.resolve(".platform/debug.ks"), bundled.keytool)
         AndroidBuildSystem.inProcess(
             bundled,
             signing,
@@ -307,6 +324,11 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
             dexCacheRoot = dexCache,
             signingResolver = signingResolver,
             platformFor = platformJarFor,
+            // A host that dexes slowly (a JVM that only interprets, which an iOS app embeds) asks for the
+            // libraries we published already dexed, as a phone does, instead of dexing each one itself.
+            dexPack = if (System.getProperty("codeassist.dexpack") == "true") {
+                dev.ide.android.support.pack.DexRepository.at { dev.ide.android.support.pack.LibraryPack.DEFAULT_BASE_URL }
+            } else null,
         )
     }
 
@@ -329,7 +351,40 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
     private val dexWarmConnection: MessageBusConnection = ctx.store.bus.connect().also { conn ->
         // A throwing subscriber aborts the model commit that published the event (the bus rethrows), so this must
         // do nothing but arm a timer, and must not throw doing it.
-        conn.subscribe(ProjectModelTopics.CHANGES, ProjectModelListener { runCatching { scheduleDexWarm() } })
+        conn.subscribe(ProjectModelTopics.CHANGES, ProjectModelListener { runCatching { scheduleDexWarm(); scheduleDexPrefetch() } })
+    }
+
+    /**
+     * Download-only counterpart of the warm: once a project's dependencies are known (a resolution finished, or the
+     * project opened), install its libraries' prebuilt dex from the dex repository into the shared cache, so the
+     * first build doesn't wait for the download. No D8, so none of the warm's cost; the "Download prebuilt
+     * libraries" setting decides whether anything is fetched (the build system's repository source reads it). Skips
+     * while a build runs: that build fetches what it needs itself.
+     */
+    private var dexPrefetchJob: Job? = null
+
+    private fun scheduleDexPrefetch() {
+        val previous = dexPrefetchJob
+        dexPrefetchJob = buildScope.launch {
+            previous?.cancelAndJoin()
+            delay(DEX_PREFETCH_DELAY_MS)      // coalesce a burst of model commits into one pass
+            if (buildJob?.isActive == true || dev.ide.platform.BuildActivity.active.value) return@launch
+            val android = androidBuild ?: return@launch
+            for (module in ctx.modules()) {
+                if (module.facets.get(AndroidFacet.KEY)?.isApplication != true) continue
+                if (unresolvedBlocker(module) != null) continue
+                val n = runCatching {
+                    kotlinx.coroutines.runInterruptible(kotlinx.coroutines.Dispatchers.IO) {
+                        android.prefetchLibraryDex(
+                            module, ctx.activeVariant(module),
+                            log = { memLog.info("dex prefetch ${module.name}: $it") },
+                            checkCanceled = { if (dev.ide.platform.BuildActivity.active.value) throw kotlinx.coroutines.CancellationException("build started") },
+                        )
+                    }
+                }.getOrDefault(0)
+                if (n > 0) memLog.info("dex prefetch: ${module.name} — $n library(ies) ready before the build")
+            }
+        }
     }
 
     init {
@@ -337,6 +392,7 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
         // dependency resolution already published — so arm once here too, or the project-open warm, the one that
         // matters most, would wait for some later model change.
         runCatching { scheduleDexWarm() }
+        runCatching { scheduleDexPrefetch() }
     }
 
     private val buildCache = BuildCache(ctx.store.rootPath.resolve(".platform/caches/build"))
@@ -653,6 +709,11 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
         programInterpreter = ctx.programInterpreter,
     )
 
+    /** The plugins' test runners, minus any that claim a kind the built-in runners own. */
+    internal fun testProviders(): List<dev.ide.build.TestProvider> =
+        ctx.platform.extensions.extensions(dev.ide.build.TEST_PROVIDER_EP)
+            .filter { it.id.isNotBlank() && it.id != TestOutput.LOCAL && it.id != TestOutput.INSTRUMENTED && ':' !in it.id }
+
     /** Messages from [buildContext]'s error channel, awaiting the next [launch]. */
     private val extensionWarnings = java.util.Collections.synchronizedList(ArrayList<String>())
 
@@ -664,6 +725,15 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
      */
     private fun contributedAction(id: String): Pair<String, RunAction>? {
         val context = buildContext()
+        // A plugin's tests: `<provider id>:<module>[:<targets>]`, the shape a gutter mark and a re-run both use.
+        for (provider in testProviders()) {
+            if (!id.startsWith("${provider.id}:")) continue
+            val rest = id.removePrefix("${provider.id}:")
+            val module = ctx.modules().firstOrNull { it.name == rest.substringBefore(':') } ?: continue
+            val targets = rest.substringAfter(':', "").split('\n').filter { it.isNotEmpty() }
+            val project = ctx.projectOf(module) ?: continue
+            provider.run(module, targets, project, context)?.let { return module.name to it }
+        }
         for (project in ctx.store.workspace.projects) {
             val system = buildSystemFor(project) ?: continue
             val spec = project.runTasksSafely(system).firstOrNull { it.id == id } ?: continue
@@ -691,6 +761,9 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
         // every such module offers — so a library module (no main) is still buildable from the Run picker.
         for (m in ctx.modules()) {
             if (!isConsoleRunModule(m)) continue
+            // A plugin's module type (a Dart package) that no build system builds offers its own rows through
+            // RUN_TASK_PROVIDER_EP; a Build row here would only fail with "no build system supports it".
+            if (buildSystemFor(m.type) == null && ctx.projectOf(m)?.let { buildSystemFor(it) } == null) continue
             if (runnableMainFor(m) != null) add(
                 RunTaskOption(
                     "run:${m.name}", "Run ${m.name}", "run"
@@ -702,6 +775,11 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
         // active variant.
         for (m in ctx.modules()) {
             if (hasTestSources(m)) add(RunTaskOption("test:${m.name}", "Test ${m.name}", "test"))
+            for (provider in testProviders()) {
+                if (runCatching { provider.appliesTo(m) }.getOrDefault(false)) {
+                    add(RunTaskOption("${provider.id}:${m.name}", "${provider.displayName} · ${m.name}", "test"))
+                }
+            }
             // Instrumented tests need a device the IDE drives over adb, so only where the installer can.
             if (m.type.id == "android-app" && ctx.apkInstaller?.runsInstrumentation == true && hasAndroidTestSources(m)) {
                 add(RunTaskOption("${TestOutput.INSTRUMENTED}:${m.name}", "Instrumented tests · ${m.name}", "test"))
@@ -713,6 +791,11 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                 // On device, the android Run builds + installs + launches. On desktop it does the same onto a
                 // device over adb, one entry per connected device, and the assemble task stays beside them.
                 val installer = ctx.apkInstaller
+                // A plugin is tried in the sandbox IDE first: no install, no restart, and a crash there leaves
+                // this IDE standing. Listed ahead of "Install plugin" so it is what Run does by default.
+                if (PluginProject.isPluginModule(m) && pluginSandbox() != null) {
+                    add(RunTaskOption("pluginSandbox:${m.name}:${v.name}", "Run plugin in sandbox $cap · ${m.name}", "android"))
+                }
                 if (installer != null) {
                     val action = if (PluginProject.isPluginModule(m)) "Install plugin" else "Run"
                     val targets = if (installer.choosesTarget) installer.targets() else emptyList()
@@ -738,8 +821,10 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                 )
             }
         }
-        // Android libraries package an .aar (per variant) — visible from Run like any other module's task.
-        for (m in ctx.modules().filter { it.type.id == "android-lib" }) {
+        // Android libraries package an .aar (per variant) — visible from Run like any other module's task. Not one a
+        // tool generated under a hidden directory of the project (a Flutter plugin's Android library, copied into
+        // `.dart_tool/`): it is built as part of the app that needs it, and nobody packages it on its own.
+        for (m in ctx.modules().filter { it.type.id == "android-lib" && !isToolGenerated(it) }) {
             for (v in AndroidVariants.compute(m)) {
                 val cap = v.name.replaceFirstChar { it.uppercase() }
                 add(
@@ -772,6 +857,14 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                 )
             )
         }
+    }
+
+    /** A module a tool keeps under a hidden directory of the project (`.dart_tool/...`), not one the user made. */
+    private fun isToolGenerated(module: dev.ide.model.Module): Boolean {
+        val root = ctx.projectOf(module)?.rootDir?.path ?: return false
+        val relative = runCatching { java.nio.file.Paths.get(root).relativize(java.nio.file.Paths.get(module.dir.path)) }.getOrNull()
+            ?: return false
+        return relative.any { it.toString().startsWith(".") }
     }
 
     /** Run/assemble the task with [id] (from [runTasks]); streams progress into [buildState]. */
@@ -948,7 +1041,7 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                         module.name,
                         graph,
                         "> assemble $variant · ${module.name}",
-                        firstBuildDexBanner(module)
+                        firstBuildDexBanner(module, variant)
                     )
                 }
 
@@ -974,7 +1067,7 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                         module.name,
                         graph,
                         "> bundle $variant (.aab) · ${module.name}",
-                        firstBuildDexBanner(module)
+                        firstBuildDexBanner(module, variant)
                     ) { log -> log("Signed bundle: $aab") }
                 }
 
@@ -1000,7 +1093,7 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                         module.name,
                         graph,
                         "> assembleAar $variant (.aar) · ${module.name}",
-                        firstBuildDexBanner(module)
+                        firstBuildDexBanner(module, variant)
                     ) { log -> log("Packaged AAR: $aar") }
                 }
 
@@ -1033,6 +1126,29 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                     }
                 }
 
+                // Compile a module's sources (no dex, no packaging) so the layout preview, which interprets the
+                // compiled classes, shows the project's own views as they are now. Started by the preview when a
+                // layout uses a project view whose source is newer than its classes.
+                id.startsWith("compileViews:") -> {
+                    val parts = id.removePrefix("compileViews:").split(":")
+                    val module = ctx.modules().firstOrNull { it.name == parts[0] }
+                        ?: return fail("No module '${parts[0]}'.")
+                    val variant = parts.getOrNull(1) ?: ctx.activeVariant(module)
+                    unresolvedBlocker(module)?.let { return fail(it) }
+                    val android = androidBuild
+                        ?: return fail("Android SDK (platform + build-tools) not found — install one to compile the preview's views.")
+                    val project = ctx.projectOf(module)
+                        ?: return fail("Internal error: no project for module '${module.name}'.")
+                    val graph = android.createBuildGraph(
+                        project,
+                        BuildRequest(listOf(module.id), VariantSelector(variant), BuildGoal.COMPILE_ONLY),
+                        buildContext(),
+                    )
+                    launch(module.name, graph, "> compile project views for the layout preview $variant · ${module.name}", null) { log ->
+                        log("Project views compiled — the layout preview shows them as they are now.")
+                    }
+                }
+
                 // Build (assemble the jar of) a plain Java/Kotlin module — a library has no `main`, so this is
                 // the only way to build it from the Run picker.
                 id.startsWith("build:") -> {
@@ -1059,6 +1175,33 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                     ) { log -> log("Built: ${jarPath(module)}") }
                 }
 
+                id.startsWith("pluginSandbox:") -> {
+                    val parts = id.removePrefix("pluginSandbox:").split(":", limit = 2)
+                    val module = ctx.modules().firstOrNull { it.name == parts[0] }
+                        ?: return fail("No module '${parts[0]}'.")
+                    val variant = parts.getOrNull(1) ?: ctx.activeVariant(module)
+                    unresolvedBlocker(module)?.let { return fail(it) }
+                    val sandbox = pluginSandbox() ?: return fail("The plugin sandbox is only available on device.")
+                    val android = androidBuild ?: return fail("Android SDK not found.")
+                    val project = ctx.projectOf(module)
+                        ?: return fail("Internal error: no project for module '${module.name}'.")
+                    val graph = android.createBuildGraph(
+                        project,
+                        BuildRequest(listOf(module.id), VariantSelector(variant), BuildGoal.ASSEMBLE),
+                        buildContext(),
+                    )
+                    val apk = AndroidBuildSystem.signedApkPath(module, variant)
+                    launch(
+                        module.name,
+                        graph,
+                        "> Run plugin in sandbox $variant · ${module.name}",
+                        firstBuildDexBanner(module, variant)
+                    ) { log ->
+                        // The sandbox says what it did: started fresh, or reloaded the plugin in place.
+                        sandbox.launch(apk, log)
+                    }
+                }
+
                 id.startsWith("androidRun:") -> {
                     // module:variant[:target]. Limit 3, because a target can be a network adb serial
                     // (`192.168.1.5:5555`) with a colon of its own.
@@ -1081,13 +1224,11 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                         ?.let { AndroidVariants.applicationId(facet, it) } ?: facet.namespace
                     val project = ctx.projectOf(module)
                         ?: return fail("Internal error: no project for module '${module.name}'.")
-                    val graph = android.createBuildGraph(
-                        project,
-                        BuildRequest(
-                            listOf(module.id), VariantSelector(variant), BuildGoal.ASSEMBLE
-                        ),
-                        buildContext(),
-                    )
+                    // Installed on this device when the installer has no other to pick: dex for it, not for the minSdk.
+                    val request = BuildRequest(listOf(module.id), VariantSelector(variant), BuildGoal.ASSEMBLE)
+                    val graph =
+                        if (installer.choosesTarget) android.createBuildGraph(project, request, buildContext())
+                        else android.createRunGraph(project, request, buildContext())
                     val apk = AndroidBuildSystem.signedApkPath(module, variant)
                     // A plugin module installs like any app, but what happens next is different: the IDE
                     // reads installed plugins once at startup, so the newly installed code is not live until
@@ -1095,14 +1236,29 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                     // wonder why nothing changed.
                     val isPlugin = PluginProject.isPluginModule(module)
                     val label = if (isPlugin) "Install plugin" else "Run"
+                    // A plugin can join the run (a Flutter app's hot reload): extras on the launch intent, then a
+                    // session of its own in the Run console once the app is up. The first that answers takes part.
+                    val participant = if (isPlugin) null else ctx.platform.extensions.extensions(ANDROID_RUN_PARTICIPANT_EP)
+                        .firstNotNullOfOrNull { p -> runCatching { p.launchExtras(module, variant) }.getOrNull()?.let { p to it } }
+                    val participantIo = participant?.let { (p, _) ->
+                        val sessionId = runConsoleSeq.incrementAndGet()
+                        RunProgramIo(sessionId, module.name, p.consoleTitle).also { io ->
+                            currentRunIo = io
+                            _runConsole.value = RunConsoleUi(sessionId, module.name, p.consoleTitle)
+                        }
+                    }
                     // On a successful build, install + launch (the OS shows its own install-confirmation).
                     launch(
                         module.name,
                         graph,
                         "> $label $variant · ${module.name}",
-                        firstBuildDexBanner(module)
+                        firstBuildDexBanner(module, variant),
+                        onComplete = if (participantIo != null) ::finalizeRunConsole else null,
                     ) { log ->
-                        installer.installAndLaunch(apk, launchPkg, target, log)
+                        val launched = installer.installAndLaunch(apk, launchPkg, target, participant?.second.orEmpty(), log)
+                        if (participant != null && participantIo != null && launched) {
+                            participant.first.afterLaunch(module, variant, participantIo, log)
+                        }
                         if (isPlugin) {
                             log("")
                             log("Installed as a plugin. Plugins load at startup, so this build is not live")
@@ -1117,11 +1273,22 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                 else -> {
                     val contributed = contributedAction(id) ?: return fail("Unknown task: $id")
                     val (label, action) = contributed
+                    // A contributor running an interactive program asked for the Run console: open the same
+                    // session a built-in console run gets and hand its I/O to the graph before it starts.
+                    val console = action.console
+                    if (console != null) {
+                        val sessionId = runConsoleSeq.incrementAndGet()
+                        val io = RunProgramIo(sessionId, label, console.title)
+                        currentRunIo = io
+                        _runConsole.value = RunConsoleUi(sessionId, label, console.title)
+                        console.io = io
+                    }
                     launch(
                         label,
                         action.graph,
                         action.header,
                         action.banner,
+                        onComplete = if (console != null) ::finalizeRunConsole else null,
                         onSuccess = action.onSuccess
                     )
                 }
@@ -1174,8 +1341,12 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
      * is empty on a machine's first Android build, so every library is dexed from scratch — the slow part of
      * a cold build. We reassure the user the next build reuses the cache, but only when there are enough
      * libraries that dexing is actually felt; a tiny app dexes fast and the notice would just be noise.
+     *
+     * A minified [variant] gets no notice: R8 dexes the whole app itself and never fills the library dex
+     * cache, so the notice would claim a first build on every release build, and the next one is no faster.
      */
-    private fun firstBuildDexBanner(module: Module): String? {
+    private fun firstBuildDexBanner(module: Module, variant: String? = null): String? {
+        if (variant != null && minifies(module, variant)) return null
         val depCount = runCatching {
             module.classpath(DependencyScope.RUNTIME_ONLY).entries.count { it.kind == ClasspathEntryKind.LIBRARY }
         }.getOrDefault(0)
@@ -1193,6 +1364,13 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
             notes += "This module's minSdk is $minSdk. Below API 26, on-device dexing must desugar the whole " + "library classpath, which is significantly slower and re-dexes every library when dependencies " + "change. If your app can require API 26+, raising minSdk makes library dexing far faster and cacheable."
         }
         return notes.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+    }
+
+    /** Whether [variant] of [module] is built through R8 (`minifyEnabled`) rather than D8 library dexing. */
+    private fun minifies(module: Module, variant: String): Boolean {
+        val facet = module.facets.get(AndroidFacet.KEY) ?: return false
+        val v = AndroidVariants.select(module, variant) ?: return false
+        return facet.buildType(v.buildTypeName)?.minifyEnabled == true
     }
 
     /** Whether the shared dex cache already holds any dexed output (so a build isn't the cold first one). */
@@ -1378,7 +1556,16 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
             }
             Guards.broker = null
             _permissionRequest.value = null
-            if (outcome?.succeeded == true && onSuccess != null) {
+            val succeeded = outcome?.succeeded == true
+            // The build's own time, taken before the post-build step: installing can wait minutes on the user
+            // (the "Install unknown apps" screen), and that read as a 13 minute build of up-to-date tasks.
+            val elapsed = System.currentTimeMillis() - start
+            // The line that tells the user how it went, in the shape every build tool closes with. Without
+            // it a finished build just stops producing output and the verdict lives only in the header pill.
+            _buildState.update { st ->
+                st.copy(log = st.log + buildVerdict(succeeded, elapsed, st.diagnostics))
+            }
+            if (succeeded && onSuccess != null) {
                 runCatching {
                     onSuccess { line ->
                         _buildState.update { st ->
@@ -1396,13 +1583,6 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
                         )
                     )
                 }
-            }
-            val succeeded = outcome?.succeeded == true
-            val elapsed = System.currentTimeMillis() - start
-            // The line that tells the user how it went, in the shape every build tool closes with. Without
-            // it a finished build just stops producing output and the verdict lives only in the header pill.
-            _buildState.update { st ->
-                st.copy(log = st.log + buildVerdict(succeeded, elapsed, st.diagnostics))
             }
             _buildState.update {
                 it.copy(
@@ -1438,7 +1618,7 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
         val wasRunning = _buildState.value.status == RunStatus.Running
         _buildState.update {
             if (it.status == RunStatus.Running) it.copy(
-                status = RunStatus.Failed, log = it.log + logLine("Stopped.", UiLogLevel.Warn)
+                status = RunStatus.Failed, stopped = true, log = it.log + logLine("Stopped.", UiLogLevel.Warn)
             ) else it
         }
         if (wasRunning) {
@@ -1572,6 +1752,10 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
 
     /** A build-blocking message when [module] (or a module it depends on) has unresolved declared dependencies,
      *  else null. A build can't succeed against a missing classpath, so we refuse with a clear, actionable why. */
+    /** The host's sandbox IDE for trying a plugin build, or null where there is none (desktop, tests). */
+    private fun pluginSandbox(): dev.ide.core.PluginSandbox? =
+        runCatching { ctx.store.workspace.serviceOrNull(dev.ide.core.PLUGIN_SANDBOX) }.getOrNull()
+
     private fun unresolvedBlocker(module: Module): String? {
         val bad = ctx.moduleBuildClosure(module)
             .flatMap { m -> ctx.dependencies.declaredUnresolved(m).map { m.name to it } }
@@ -1748,6 +1932,9 @@ internal class BuildService(private val ctx: EngineContext) : Disposable, BuildC
          *  commits, then the finished resolution) arms it once, and that a user who immediately hits Run gets the
          *  machine to themselves. */
         private const val DEX_WARM_DELAY_MS = 15_000L
+
+        /** Short: the point of prefetching is to finish before a build the user may start right after resolving. */
+        private const val DEX_PREFETCH_DELAY_MS = 2_000L
 
         /** Coalesce console output into chunks up to this size; cap the retained transcript so an interactive
          *  program's output is otherwise unbounded. */

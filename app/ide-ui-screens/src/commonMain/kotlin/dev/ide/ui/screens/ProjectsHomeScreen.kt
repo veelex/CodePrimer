@@ -1,5 +1,12 @@
 package dev.ide.ui.screens
 
+import dev.ide.ui.distinctKeys
+import dev.ide.ui.components.HalloweenBackdrop
+import dev.ide.ui.components.WinterBackdrop
+import dev.ide.ui.components.SeasonalMascot
+import dev.ide.ui.components.SeasonalEmptyArt
+import dev.ide.ui.theme.LocalSeason
+import dev.ide.ui.theme.Season
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.text.BasicTextField
@@ -108,6 +115,8 @@ import dev.ide.ui.generated.resources.home_share
 import dev.ide.ui.generated.resources.home_sponsor
 import dev.ide.ui.generated.resources.home_star_github
 import dev.ide.ui.generated.resources.join_the_community
+import dev.ide.ui.generated.resources.home_get_plugins_content
+import dev.ide.ui.generated.resources.home_get_plugins
 import dev.ide.ui.generated.resources.join_the_community_content
 import dev.ide.ui.generated.resources.project_opened_days
 import dev.ide.ui.generated.resources.project_opened_hours
@@ -149,8 +158,8 @@ import dev.ide.ui.theme.tileShape
 import dev.ide.ui.theme.tonalPair
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.jetbrains.compose.resources.pluralStringResource
-import androidx.compose.material3.AlertDialog
+import dev.ide.ui.pluralStringResource
+import dev.ide.ui.dialog.AlertDialog
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
@@ -171,6 +180,9 @@ import dev.ide.ui.generated.resources.home_delete_confirm_body
 import dev.ide.ui.generated.resources.home_delete_confirm_title
 import dev.ide.ui.generated.resources.home_more_actions
 import org.jetbrains.compose.resources.stringResource
+import dev.ide.ui.backend.UiStoreUpdate
+import dev.ide.ui.generated.resources.store_update_versions
+import dev.ide.ui.generated.resources.home_update_review
 
 /** Which list the Home screen's segment chips are showing. */
 enum class HomeSegment { Projects, Updates, Saved }
@@ -208,6 +220,8 @@ fun ProjectsHomeScreen(
     onOpenHub: (() -> Unit)? = null,
     onSubmitSuggestions: (() -> Unit)? = null,
     onJoinDiscord: (() -> Unit)? = null,
+    /** Open the Plugins screen on its download tab. Null hides the card (a host that cannot open links). */
+    onGetPlugins: (() -> Unit)? = null,
     onSponsor: (() -> Unit)? = null,
     onStarOnGitHub: (() -> Unit)? = null,
     storagePath: String? = null,
@@ -239,6 +253,21 @@ fun ProjectsHomeScreen(
      */
     accountRequested: Boolean = false,
     onAccountRequestHandled: () -> Unit = {},
+    /**
+     * A seasonal card (Halloween's), shown above the project list. A slot rather than data so this screen does
+     * not need to know which season it is or what dressing up changes; null shows nothing.
+     */
+    seasonalCard: (@Composable (Modifier) -> Unit)? = null,
+    /**
+     * False while the host is still reading the project list from disk (it does that off the main thread).
+     * The empty "no projects yet" state is held back until then, so a user with projects does not see it
+     * flash on launch.
+     */
+    projectsLoaded: Boolean = true,
+    /** Store projects installed here that have a newer version: the Updates segment. */
+    updates: List<UiStoreUpdate> = emptyList(),
+    /** Opens an update's listing, where the update is applied (or offered as a copy). */
+    onOpenUpdate: (UiStoreUpdate) -> Unit = {},
 ) {
     var segment by remember { mutableStateOf(HomeSegment.Projects) }
     // Deleting wipes the project from disk and nothing else in this flow asks first.
@@ -269,6 +298,7 @@ fun ProjectsHomeScreen(
     if (maxWidth >= ProjectsWideBreakpoint) {
         WideProjectsHome(
             projects = ordered,
+            projectsLoaded = projectsLoaded,
             now = now,
             icons = icons,
             loadIcon = loadIcon,
@@ -282,12 +312,17 @@ fun ProjectsHomeScreen(
             onRequestRename = onRenameProject?.let { { project: ProjectInfo -> pendingRename = project } },
             showLegacyRecovery = showLegacyRecovery,
             onDismissLegacyRecovery = onDismissLegacyRecovery,
+            seasonalCard = seasonalCard,
             bell = bell,
             onOpenAccount = { sheet = HomeSheet.Account },
             onJoinDiscord = onJoinDiscord,
+            onGetPlugins = onGetPlugins,
         )
     } else
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background), contentAlignment = Alignment.TopCenter) {
+      // Behind everything, so the list scrolls over it; each draws nothing outside its season.
+      HalloweenBackdrop()
+      WinterBackdrop()
       PullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = {
@@ -319,7 +354,7 @@ fun ProjectsHomeScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
-        ) {
+        ) { distinctKeys {
             item("header") { HomeHeader(onOpenAccount = { sheet = HomeSheet.Account }, bell = bell) }
             item("actions") {
                 HomeActions(
@@ -336,22 +371,40 @@ fun ProjectsHomeScreen(
                     CommunityCard(onJoinDiscord, Modifier.padding(horizontal = 20.dp).padding(top = 16.dp))
                 }
             }
+            if (onGetPlugins != null) {
+                item("plugins") {
+                    GetPluginsCard(onGetPlugins, Modifier.padding(horizontal = 20.dp).padding(top = 12.dp))
+                }
+            }
             item("segments") {
                 SegmentRow(
                     segment = segment,
                     projectCount = ordered.size,
-                    // Both are 0 until the store backend lands; see the KDoc above.
-                    updateCount = 0,
+                    // Saved is still 0 until favorites reach Home; see the KDoc above.
+                    updateCount = updates.size,
                     savedCount = 0,
                     onSelect = { segment = it },
                 )
+            }
+
+            if (seasonalCard != null) {
+                item("seasonal") {
+                    // A full-bleed announcement reaches past the slot's margin to the screen edges.
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        dev.ide.ui.components.LocalAnnouncementHost provides dev.ide.ui.components.AnnouncementHost(bleed = PhoneListInset, wide = false),
+                    ) { seasonalCard(Modifier.padding(horizontal = PhoneListInset).padding(top = 16.dp)) }
+                }
             }
 
             if (showLegacyRecovery) {
                 item("legacy") { LegacyRecoveryNotice(onDismissLegacyRecovery) }
             }
 
-            if (segment == HomeSegment.Projects && ordered.isNotEmpty()) {
+            if (segment == HomeSegment.Updates && updates.isNotEmpty()) {
+                itemsIndexedKeyed(updates, key = { _, u -> "update_${u.item.id}" }) { _, u ->
+                    UpdateRow(u, onOpen = { onOpenUpdate(u) })
+                }
+            } else if (segment == HomeSegment.Projects && ordered.isNotEmpty()) {
                 itemsIndexedKeyed(ordered, key = { _, p -> p.rootPath }) { i, project ->
                     LocalProjectCard(
                         project = project,
@@ -372,7 +425,7 @@ fun ProjectsHomeScreen(
                     )
                 }
             } else {
-                item("empty") { EmptyList() }
+                if (projectsLoaded) item("empty") { EmptyList() }
             }
 
             // A native ad below the project list — an idle "between tasks" spot, never over the actions.
@@ -383,7 +436,7 @@ fun ProjectsHomeScreen(
             if (mostRecent != null) {
                 item("resume") { ResumeCard(mostRecent, now) { onOpen(mostRecent) } }
             }
-        }
+        } }
       }
     }
     }
@@ -510,7 +563,7 @@ private fun HomeHeader(
         // the equivalent control one tab away.
         SquareToneButton(
             glyph = CaSymbols.accountCircle,
-            contentDescription = stringResource(Res.string.home_seg_projects),
+            contentDescription = stringResource(Res.string.home_account),
             onClick = onOpenAccount,
             shape = CircleShape,
             size = 44.dp,
@@ -581,7 +634,7 @@ private fun SegmentRow(
         Modifier.fillMaxWidth().padding(top = 20.dp),
         contentPadding = PaddingValues(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    ) { distinctKeys {
         item("projects") {
             CountFilterChip(
                 label = stringResource(Res.string.home_seg_projects),
@@ -613,7 +666,7 @@ private fun SegmentRow(
                 )
             }
         }
-    }
+    } }
 }
 
 /**
@@ -873,13 +926,74 @@ private fun EmptyList(inset: Dp = PhoneListInset, top: Dp = 24.dp) {
             .padding(horizontal = 24.dp, vertical = 40.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Symbol(CaSymbols.folderOpen, contentDescription = null, size = 40.dp, tint = c.outlineVariant)
+        SeasonalEmptyArt(size = 56.dp) {
+            Symbol(CaSymbols.folderOpen, contentDescription = null, size = 40.dp, tint = c.outlineVariant)
+        }
         Text(
             stringResource(Res.string.home_empty_list),
             style = MaterialTheme.typography.bodyLarge,
             color = c.onSurfaceVariant,
             modifier = Modifier.padding(top = 8.dp),
         )
+    }
+}
+
+/**
+ * One installed store project with a newer version: its name, the versions, and the way to it. The update
+ * itself happens on the listing, which is where the user can see what changed and where a project they have
+ * edited is offered as a copy instead.
+ */
+@Composable
+private fun UpdateRow(update: UiStoreUpdate, onOpen: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    Surface(
+        onClick = onOpen,
+        shape = RoundedCornerShape(24.dp),
+        color = c.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = PhoneListInset).padding(top = 12.dp),
+    ) {
+        Row(
+            Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Box(
+                Modifier.size(46.dp).clip(RoundedCornerShape(14.dp)).background(c.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Symbol(CaSymbols.update, contentDescription = null, size = 22.dp, tint = c.onPrimaryContainer)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    update.item.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    stringResource(
+                        Res.string.store_update_versions,
+                        update.installedVersion ?: "?",
+                        update.availableVersion ?: "?",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.onSurfaceVariant,
+                )
+                // What the new version says it changes, so a fix can be told from a rewrite before opening it.
+                changelogPreview(update.item.changelog)?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+            Text(stringResource(Res.string.home_update_review), style = MaterialTheme.typography.labelLarge, color = c.primary)
+        }
     }
 }
 
@@ -1111,6 +1225,42 @@ private fun CommunityCard(onClick: () -> Unit, modifier: Modifier = Modifier) {
     }
 }
 
+/** Home's way to more languages and tools: the Plugins screen, on its download tab. */
+@Composable
+private fun GetPluginsCard(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(24.dp),
+        color = c.surfaceContainerLow,
+        contentColor = c.onSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, c.primary.copy(alpha = 0.35f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Box(
+                Modifier.size(44.dp).background(c.primary, RoundedCornerShape(14.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Symbol(CaSymbols.extension, contentDescription = null, size = 24.dp, tint = c.onPrimary, filled = true)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(Res.string.home_get_plugins), style = MaterialTheme.typography.titleMedium, color = c.onSurface)
+                Text(
+                    stringResource(Res.string.home_get_plugins_content),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = c.onSurfaceVariant,
+                )
+            }
+            Symbol(CaSymbols.chevronRight, contentDescription = null, size = 22.dp, tint = c.onSurfaceVariant)
+        }
+    }
+}
+
 // ---- helpers ----
 
 @Composable
@@ -1199,6 +1349,9 @@ private val ProjectsWideMaxWidth = 1120.dp
 /** From this width the wide rows also show the kind and module count as a column of their own. */
 private val ProjectsKindColumnBreakpoint = 760.dp
 
+/** Below this width the header's secondary buttons drop their labels so the title is not squeezed out. */
+private val ProjectsLabelledActionsBreakpoint = 900.dp
+
 private enum class ProjectSort { Recent, Name }
 
 /**
@@ -1211,6 +1364,7 @@ private enum class ProjectSort { Recent, Name }
 @Composable
 private fun WideProjectsHome(
     projects: List<ProjectInfo>,
+    projectsLoaded: Boolean,
     now: Long,
     icons: ProjectIconCache,
     loadIcon: (suspend (ProjectInfo) -> UiProjectIcon?)?,
@@ -1224,9 +1378,11 @@ private fun WideProjectsHome(
     onRequestRename: ((ProjectInfo) -> Unit)?,
     showLegacyRecovery: Boolean,
     onDismissLegacyRecovery: () -> Unit,
+    seasonalCard: (@Composable (Modifier) -> Unit)?,
     bell: (@Composable () -> Unit)?,
     onOpenAccount: () -> Unit,
     onJoinDiscord: (() -> Unit)?,
+    onGetPlugins: (() -> Unit)? = null,
 ) {
     val c = MaterialTheme.colorScheme
     var query by rememberSaveable { mutableStateOf("") }
@@ -1239,103 +1395,128 @@ private fun WideProjectsHome(
     }
     val sidebarShown = LocalHomeSidebarShown.current
     BoxWithConstraints(Modifier.fillMaxSize().background(c.background)) {
+        HalloweenBackdrop()
+        WinterBackdrop()
         val showKind = maxWidth >= ProjectsKindColumnBreakpoint
-        Column(Modifier.widthIn(max = ProjectsWideMaxWidth).fillMaxSize().padding(horizontal = 28.dp)) {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    stringResource(Res.string.home_your_projects),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = c.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (onImportProject != null) {
-                    HeaderButton(CaSymbols.folderOpen, stringResource(Res.string.home_import_project), primary = false, onClick = onImportProject)
-                }
-                if (onCloneRepository != null) {
-                    HeaderButton(CaSymbols.forkRight, stringResource(Res.string.home_clone_repository), primary = false, onClick = onCloneRepository)
-                }
-                HeaderButton(CaSymbols.add, stringResource(Res.string.home_new_project), primary = true, onClick = onNewProject)
-                if (!sidebarShown) {
-                    bell?.invoke()
-                    SquareToneButton(
-                        glyph = CaSymbols.accountCircle,
-                        contentDescription = stringResource(Res.string.home_account),
-                        onClick = onOpenAccount,
-                        shape = CircleShape,
-                        size = 44.dp,
+        // Below this the labelled Import and Clone buttons leave no room for the title, which was cut to
+        // "Your ...". They keep their icons and the primary action keeps its label.
+        val compactActions = maxWidth < ProjectsLabelledActionsBreakpoint
+        // One scrolling list, header included: with the header, cards and search fixed above a list of their own,
+        // a landscape tablet or a short window left the projects a strip at the bottom to scroll in.
+        LazyColumn(
+            Modifier.widthIn(max = ProjectsWideMaxWidth).fillMaxSize().padding(horizontal = 28.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) { distinctKeys {
+            item("header") {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        stringResource(Res.string.home_your_projects),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = c.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (onImportProject != null) {
+                        HeaderButton(CaSymbols.folderOpen, stringResource(Res.string.home_import_project), primary = false, iconOnly = compactActions, onClick = onImportProject)
+                    }
+                    if (onCloneRepository != null) {
+                        HeaderButton(CaSymbols.forkRight, stringResource(Res.string.home_clone_repository), primary = false, iconOnly = compactActions, onClick = onCloneRepository)
+                    }
+                    HeaderButton(CaSymbols.add, stringResource(Res.string.home_new_project), primary = true, onClick = onNewProject)
+                    if (!sidebarShown) {
+                        bell?.invoke()
+                        SquareToneButton(
+                            glyph = CaSymbols.accountCircle,
+                            contentDescription = stringResource(Res.string.home_account),
+                            onClick = onOpenAccount,
+                            shape = CircleShape,
+                            size = 44.dp,
+                        )
+                    }
                 }
             }
-            if (onJoinDiscord != null) CommunityCard(onJoinDiscord, Modifier.padding(bottom = 16.dp))
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // The field caps its width; the box takes the rest, so the sort sits at the right edge, under
-                // the header's buttons, rather than wherever the capped field happens to end.
-                Box(Modifier.weight(1f)) {
-                    SearchPill(
-                        query, { query = it }, stringResource(Res.string.home_search_projects),
-                        Modifier.widthIn(max = 380.dp).fillMaxWidth(),
-                    )
+            if (onJoinDiscord != null) item("community") { CommunityCard(onJoinDiscord, Modifier.padding(bottom = 12.dp)) }
+            if (onGetPlugins != null) item("plugins") { GetPluginsCard(onGetPlugins, Modifier.padding(bottom = 16.dp)) }
+            item("search") {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    // The field caps its width; the box takes the rest, so the sort sits at the right edge, under
+                    // the header's buttons, rather than wherever the capped field happens to end.
+                    Box(Modifier.weight(1f)) {
+                        SearchPill(
+                            query, { query = it }, stringResource(Res.string.home_search_projects),
+                            Modifier.widthIn(max = 380.dp).fillMaxWidth(),
+                        )
+                    }
+                    SortChooser(sort) { sort = it }
                 }
-                SortChooser(sort) { sort = it }
             }
             // Every gap down the wide column is 16dp: the search row already leaves 8 below itself.
-            if (showLegacyRecovery) LegacyRecoveryNotice(onDismissLegacyRecovery, inset = 0.dp, top = 8.dp)
-            LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
-                if (shown.isEmpty()) {
-                    item("empty") {
-                        if (projects.isEmpty()) {
-                            EmptyList(inset = 0.dp, top = if (showLegacyRecovery) 16.dp else 8.dp)
-                        } else {
+            if (seasonalCard != null) {
+                item("seasonal") {
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        dev.ide.ui.components.LocalAnnouncementHost provides dev.ide.ui.components.AnnouncementHost(wide = true),
+                    ) { seasonalCard(Modifier.padding(top = 8.dp, bottom = 8.dp)) }
+                }
+            }
+            if (showLegacyRecovery) item("legacy") { LegacyRecoveryNotice(onDismissLegacyRecovery, inset = 0.dp, top = 8.dp) }
+            if (shown.isEmpty() && projectsLoaded) {
+                item("empty") {
+                    if (projects.isEmpty()) {
+                        EmptyList(inset = 0.dp, top = if (showLegacyRecovery) 16.dp else 8.dp)
+                    } else {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 24.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            SeasonalMascot(44.dp)
                             Text(
                                 stringResource(Res.string.home_no_match, query.trim()),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = c.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 24.dp),
                             )
                         }
                     }
                 }
-                itemsIndexedKeyed(shown, key = { _, p -> p.rootPath }) { i, project ->
-                    DenseProjectRow(
-                        project = project,
-                        index = i,
-                        now = now,
-                        icon = projectIconImage(project, icons, loadIcon, loadIconImage),
-                        showKind = showKind,
-                        onOpen = { onOpen(project) },
-                        onShare = onExportProject?.let { export -> { export(project) } },
-                        onDelete = onRequestDelete?.let { request -> { request(project) } },
-                        onRename = onRequestRename?.let { request -> { request(project) } },
-                    )
-                }
-                item("ad") { AdSlot(AdPlacement.PROJECTS, Modifier.padding(top = 16.dp)) }
             }
-        }
+            itemsIndexedKeyed(shown, key = { _, p -> p.rootPath }) { i, project ->
+                DenseProjectRow(
+                    project = project,
+                    index = i,
+                    now = now,
+                    icon = projectIconImage(project, icons, loadIcon, loadIconImage),
+                    showKind = showKind,
+                    onOpen = { onOpen(project) },
+                    onShare = onExportProject?.let { export -> { export(project) } },
+                    onDelete = onRequestDelete?.let { request -> { request(project) } },
+                    onRename = onRequestRename?.let { request -> { request(project) } },
+                )
+            }
+            item("ad") { AdSlot(AdPlacement.PROJECTS, Modifier.padding(top = 16.dp)) }
+        } }
     }
 }
 
 /** A compact header button: filled for the primary action, outlined for the others. */
 @Composable
-private fun HeaderButton(glyph: Char, label: String, primary: Boolean, onClick: () -> Unit) {
+private fun HeaderButton(glyph: Char, label: String, primary: Boolean, iconOnly: Boolean = false, onClick: () -> Unit) {
     val content: @Composable RowScope.() -> Unit = {
-        Symbol(glyph, contentDescription = null, size = 18.dp)
-        Spacer(Modifier.width(8.dp))
-        Text(label, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+        Symbol(glyph, contentDescription = label.takeIf { iconOnly }, size = 18.dp)
+        if (!iconOnly) {
+            Spacer(Modifier.width(8.dp))
+            Text(label, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+        }
     }
-    val padding = PaddingValues(start = 14.dp, end = 18.dp)
+    val padding = if (iconOnly) PaddingValues(horizontal = 14.dp) else PaddingValues(start = 14.dp, end = 18.dp)
     if (primary) {
         Button(onClick = onClick, contentPadding = padding, modifier = Modifier.height(40.dp), content = content)
     } else {

@@ -188,15 +188,19 @@ and tests key on). Categories, with representative codes:
 
 - **Resolution / calls / types** — `kt.unresolved`, `kt.typeMismatch`, `kt.argumentCount`,
   `kt.constructorArgs`, `kt.namedArgument`, `kt.notCallable`, `kt.cannotInferType`, `kt.overloadAmbiguity`,
-  `kt.classifierAsValue`, `kt.destructuring`, `kt.delegateOperator`.
+  `kt.classifierAsValue`, `kt.destructuring`, `kt.delegateOperator`, `kt.lambdaParameters`,
+  `kt.instanceAccessViaType`, `kt.notIterable`, `kt.noSetOperator`, `kt.returnValueExpected`.
 - **Nullability** — `kt.unsafeNullable`, `kt.redundantNotNull`, `kt.redundantSafeCall`, `kt.uselessElvis`,
   `kt.senselessComparison`.
 - **Control flow** — `kt.missingReturn`, `kt.unreachable`, `kt.uninitializedVariable`, `kt.whenExhaustive`,
-  `kt.duplicateWhenBranch`, `kt.unreachableCatch`.
+  `kt.duplicateWhenBranch`, `kt.unreachableCatch`, `kt.breakOrContinueOutsideLoop`, `kt.unresolvedLabel`,
+  `kt.ifAsExpression`, `kt.noThis`.
 - **Declarations / modifiers** — `kt.conflictingDeclaration`, `kt.conflictingImport`, `kt.modifiers`,
-  `kt.valReassign`, `kt.valVarParameter`, `kt.mustBeInitialized`, `kt.lateinit`, `kt.constMisuse`, `kt.functionNoBody`.
-- **Inheritance / override** — `kt.abstractNotImplemented`, `kt.nothingToOverride`, `kt.overrideRequired`,
-  `kt.abstractInstantiation`, `kt.supertypeNotInitialized`.
+  `kt.valReassign`, `kt.valVarParameter`, `kt.mustBeInitialized`, `kt.lateinit`, `kt.constMisuse`, `kt.functionNoBody`,
+  `kt.dataClass`, `kt.exposedVisibility`, `kt.invisibleReference`.
+- **Inheritance / override** — `kt.abstractNotImplemented` (with `kt.abstractClassMemberNotImplemented`, `kt.manyImplMemberNotImplemented` and `kt.manyInterfacesMemberNotImplemented`, K2's four names for it), `kt.nothingToOverride`, `kt.overrideRequired`,
+  `kt.abstractInstantiation`, `kt.supertypeNotInitialized`, `kt.overridingFinal`, `kt.overrideReturnType`,
+  `kt.noConstructor`.
 - **Generics / variance** — `kt.typeArgumentCount`, `kt.upperBoundViolated`, `kt.varianceConflict`,
   `kt.conflictingProjection`, `kt.redundantProjection`.
 - **Redundancy / style (warnings/hints)** — `kt.unusedImport`, `kt.unusedPrivate`, `kt.unusedLocal`,
@@ -209,6 +213,19 @@ and tests key on). Categories, with representative codes:
 Like the rest of the model the checks are conservative — an unmodelled shape under-reports rather than
 producing a false error.
 
+Both directions are held by tests. The sweeps (`KotlinRealWorldAnalysisSweepTest`) run the checks over real,
+compiling code and treat every error as a suspected false positive; each sweep also writes every error it
+found to `kt-sweep-<name>.txt` in the JVM's temp directory, so two runs can be diffed line by line.
+`KotlinErrorRecallTest` holds the other direction: `lang/lang-kotlin/recall/must-error.txt` is a list of
+ordinary compile errors, each with the code the editor must report for it, and `must-be-clean.txt` is valid
+code written to look like each of them. A new check belongs in both files.
+
+The checks that read an inferred type trust it only where it was read rather than guessed: a nullable value
+is reported where a non-null one is required only at the first use of a local whose `?` is written on its
+declaration (every guard that would narrow it mentions the name), a numeric width mismatch only for a
+literal or a local with a written type, and a nullable argument only against a parameter declared in this
+project's source (a library signature arrives with its type arguments already substituted).
+
 ### Quick-fixes
 
 Diagnostics carry code-keyed fixes into the editor lightbulb / Alt-Enter:
@@ -218,7 +235,7 @@ Diagnostics carry code-keyed fixes into the editor lightbulb / Alt-Enter:
   `import android.widget.LinearLayout.LayoutParams`), spliced in sorted position; a `kt.delegateOperator`
   additionally offers the missing `getValue`/`setValue` import (`import androidx.compose.runtime.getValue`
   for `by mutableStateOf`).
-- **Implement members** — for `kt.abstractNotImplemented`, generate `override` stubs for the unimplemented
+- **Implement members** — for `kt.abstractNotImplemented` and its siblings, generate `override` stubs for the unimplemented
   inherited members and insert them into the class body (same stub text completion's override items use).
 
 ## Other editor features
@@ -400,9 +417,19 @@ Kotlin support is **beta**. The list below reflects what ships today and what is
 
 ### Planned / TODO
 
-- **Find usages and rename** for Kotlin symbols (Java rename ships; Kotlin is not yet wired).
-- **More quick-fixes / intentions** keyed off the existing diagnostics (make `var`, add non-null assertion,
-  remove redundant cast, remove unused import/symbol, add `override`).
+- **Find usages / rename follow-ups.** Shipped: Kotlin Find Usages and Rename (`KotlinUsageTarget`: a symbol is
+  identified by its declaration; a call resolves to the overload it binds to, so Find Usages tells overloads
+  apart while Rename moves them together with the override family (Java overrides included); locals and privates search
+  only their scope; a top-level class's own file is renamed with it), and a Java symbol's Kotlin references are
+  found and renamed with it, and Java code using a Kotlin declaration (through its light class, overloads told
+  apart by parameter types, a property's `getX()`/`setX()` accessors included) is found and renamed too. Not yet:
+  a Java getter used as a Kotlin property (`getName()` / `.name`); named-argument labels; Kotlin top-level
+  functions called from Java through their file facade (`UtilKt.f()`).
+- **More quick-fixes**: create function/class from an unresolved reference, change a type on `kt.typeMismatch`,
+  "Opt in" for `kt.optInUsage`. (Shipped in `KotlinQuickFixes`: remove unused import / local / private member,
+  `_` for an unused lambda parameter, `var`↔`val`, drop a redundant `?.` / `!!` / cast / elvis / projection /
+  template braces, property access syntax, safe call or `!!` on a nullable receiver, add/remove `override`,
+  and "Add remaining branches" / "Add 'else' branch" on a non-exhaustive `when`.)
 - **Visibility diagnostics** (using an `internal`/`private` declaration out of scope).
 - **Inference improvements** — see *Known limitations* below.
 

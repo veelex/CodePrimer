@@ -43,6 +43,9 @@ class PluginManager(
      * in a standalone test, and a plugin missing from it is simply handed no directory.
      */
     private val nativeLibraryDirs: Map<String, Path> = emptyMap(),
+    /** Where each plugin's [PluginRegistration.privateDataDir] is created, as [dataRoot] is for `dataDir`: the
+     *  host's private storage. Null in a standalone test, which gets a per-process temporary root. */
+    private val privateDataRoot: Path? = null,
 ) {
 
     private class Loaded(val plugin: Plugin, val teardown: CompositeDisposable)
@@ -90,7 +93,14 @@ class PluginManager(
      * plugin managed to contribute first is unregistered before the throw propagates, so a half-registered
      * plugin never survives as an untracked contribution on the registry.
      */
-    fun load(plugin: Plugin) {
+    fun load(plugin: Plugin) = load(plugin, nativeLibraryDirs[plugin.manifest.pluginId.value])
+
+    /**
+     * [load], handing the plugin [nativeLibraryDir] as where its packaged native libraries were unpacked. For a
+     * plugin loaded after the manager was built (a new build of it replacing the old one), whose libraries are
+     * somewhere the constructor's map could not know.
+     */
+    fun load(plugin: Plugin, nativeLibraryDir: Path?) {
         val id = plugin.manifest.pluginId
         // A built-in that forgot to override `manifest` would otherwise register everything it contributes
         // under the empty id, which unload cannot find again and the Plugins screen cannot show. An
@@ -108,7 +118,8 @@ class PluginManager(
                 PluginRegistrationImpl(
                     id, registry, teardown, bus, hostVersion, appServices,
                     dataRoot ?: defaultDataRoot(),
-                    nativeLibraryDirs[id.value],
+                    nativeLibraryDir,
+                    privateDataRoot ?: defaultPrivateDataRoot(),
                 )
             )
         } catch (t: Throwable) {
@@ -136,6 +147,9 @@ class PluginManager(
      * plugins visited as roots in declaration order, so the result is deterministic and independent plugins
      * keep their declared relative order. Throws [IllegalArgumentException] on a duplicate id, a `dependsOn`
      * referencing a plugin not in [plugins], or a dependency cycle.
+     *
+     * An `optionalDependsOn` that is in [plugins] orders the same way; one that is not is skipped. An optional
+     * edge that would close a cycle is dropped rather than failing the launch: it promised nothing.
      */
     private fun topoSort(plugins: List<Plugin>): List<Plugin> {
         val byId = LinkedHashMap<String, Plugin>()
@@ -156,6 +170,10 @@ class PluginManager(
             if (p.manifest.id in placed) return
             require(onStack.add(p.manifest.id)) { "plugin dependency cycle at '${p.manifest.id}'" }
             for (dep in p.manifest.dependsOn) visit(byId.getValue(dep))
+            for (dep in p.manifest.optionalDependsOn) {
+                val target = byId[dep] ?: continue
+                if (dep !in onStack) visit(target)
+            }
             onStack.remove(p.manifest.id)
             placed.add(p.manifest.id)
             ordered.add(p)

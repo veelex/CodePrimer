@@ -107,6 +107,10 @@ internal class WorkspaceEventHub(
         /** A path under an Android `res/` tree (a change to it can change the synthetic R). */
         fun isResourcePath(path: Path): Boolean
 
+        /** A file of a type only a plugin's index reads ([dev.ide.index.IndexExtension.sourceFileExtensions]),
+         *  such as `.swift`. A save or create re-indexes it like `.java`/`.kt`, and touches nothing else. */
+        fun isPluginIndexedSource(path: Path): Boolean = false
+
         /** The file system changed under the UI rather than through it: the file tree and any clean open
          *  tab must re-read from disk. The seam the host's file-system epoch hangs off. */
         fun fileSystemChanged()
@@ -168,6 +172,16 @@ internal class WorkspaceEventHub(
         val events = ArrayList<VfsEvent>(edited.size + moved.size)
         edited.mapTo(events) { changedEvent(it, null) }
         moved.mapTo(events) { (from, to) -> FileMoved(store.vfs.fileFor(to), from.toString(), to.toString()) }
+        publish(events)
+    }
+
+    /** A batch file operation (the tree's move/copy/delete of many items, or its undo): [moved] old -> new,
+     *  [created] files, [deleted] items, published as ONE batch so the reaction runs once for the lot. */
+    fun filesTransferred(moved: Map<Path, Path>, created: List<Path>, deleted: List<Path>) {
+        val events = ArrayList<VfsEvent>(moved.size + created.size + deleted.size)
+        moved.mapTo(events) { (from, to) -> FileMoved(store.vfs.fileFor(to), from.toString(), to.toString()) }
+        created.mapTo(events) { FileCreated(store.vfs.fileFor(it)) }
+        deleted.mapTo(events) { FileDeleted(store.vfs.fileFor(it)) }
         publish(events)
     }
 
@@ -283,6 +297,8 @@ internal class WorkspaceEventHub(
                             reactions.reindexSourceAsync(p)
                             // Java sees Kotlin through light classes: re-read this one file, not the project.
                             if (isKotlin(p)) reactions.kotlinSourceChanged(p)
+                        } else if (reactions.isPluginIndexedSource(p)) {
+                            reactions.reindexSourceAsync(p)
                         }
                     }
 
@@ -302,6 +318,11 @@ internal class WorkspaceEventHub(
                             reactions.reindexSourceAsync(p)
                             invalidate = true; membershipChanged = true
                             if (isKotlin(p)) synthetic = true
+                        } else if (reactions.isPluginIndexedSource(p)) {
+                            // Only a plugin's index reads it: add it to the index, no classpath re-sync and
+                            // no analyzer teardown, since neither the classpath nor a Java/Kotlin name changed.
+                            reactions.reindexSourceAsync(p)
+                            membershipChanged = true
                         } else {
                             resync = true // a non-source file (a dropped jar) can change the classpath
                         }
@@ -331,10 +352,11 @@ internal class WorkspaceEventHub(
             // `invalidate` (analyzer/name-env teardown) is DECOUPLED from `resync` (full library+SDK re-index):
             // a source-set change needs only the former; a full re-sync is reserved for CLASSPATH changes (a
             // jar, a model/settings edit, an ambiguous delete/move — set explicitly by those branches).
-            if (invalidate) {
-                reactions.invalidateAnalyzers()
-                synthetic = true
-            }
+            // Not the synthetic classes with it: R, BuildConfig and ViewBinding come from resources, and a Kotlin
+            // file's light classes were re-read above, file by file. The branches that do change them (a
+            // resource, a created Kotlin file, a delete or a move) say so themselves. Rebuilding them after
+            // every cross-file rename made the first Java lookup that followed rebuild R from scratch.
+            if (invalidate) reactions.invalidateAnalyzers()
             if (synthetic) reactions.invalidateSyntheticClasses()
             if (resync) reactions.resyncIndex(IndexPassTrigger.FILES)
             if (external) reactions.fileSystemChanged()

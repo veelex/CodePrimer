@@ -44,7 +44,7 @@ class PluginManifestCompletion(
 
         when (val key = keyBeingValued(head)) {
             null -> keys(params, result)
-            "dependsOn" -> knownPluginIds().forEach { id ->
+            "dependsOn", "optionalDependsOn" -> knownPluginIds().forEach { id ->
                 add(params, result, id, CompletionItemKind.VARIABLE, "an installed or built-in plugin id")
             }
             "capabilities" -> CAPABILITIES.forEach { (value, detail) ->
@@ -129,6 +129,7 @@ class PluginManifestCompletion(
             "entryPoints" to "fully-qualified classes implementing Plugin",
             "uiEntryPoints" to "fully-qualified classes implementing UiPlugin (Compose UI)",
             "dependsOn" to "plugin ids that must load first",
+            "optionalDependsOn" to "plugin ids this one works with; load first when installed",
             "capabilities" to "what the plugin declares it does",
             "minHostVersion" to "oldest CodeAssist this plugin runs on",
         )
@@ -151,6 +152,7 @@ class PluginManifestCompletion(
                 PluginCapabilities.BUILD_SOURCE_GENERATOR -> "generates source at build time"
                 PluginCapabilities.BUILD_RUN_TASK -> "contributes a Run-picker row"
                 PluginCapabilities.LANG_BACKEND -> "teaches the editor a language"
+                PluginCapabilities.LANG_SERVER -> "runs a language server for a language"
                 PluginCapabilities.MODEL_MODULE_TYPE -> "contributes a kind of module"
                 PluginCapabilities.MODEL_FACET -> "attaches its own module configuration"
                 PluginCapabilities.FS_READ -> "reads project files"

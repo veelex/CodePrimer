@@ -41,6 +41,9 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
+/** The most of one thread's frames an ANR report carries: room for `AnrTrace.MAX_FRAMES` Compose-length frames. */
+private const val ANR_FRAMES_CHARS = 4_000
+
 /**
  * On-device bootstrap for the IDE engine, the Android counterpart to :ide-desktop's wiring. ART has no
  * JDK to detect, so the Android SDK's `android.jar` (signatures for `java.*` + `android.*`) ships as an
@@ -55,6 +58,18 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object AndroidIde {
 
+    /**
+     * How [dev.ide.core.BackgroundThreads] lower themselves here: nice 5, a third of a normal thread's CPU share
+     * whenever the UI thread or the GC want it. Not [android.os.Process.THREAD_PRIORITY_BACKGROUND] (10): at 10
+     * and above Android also moves the thread into the background cpuset, little cores only, which would starve
+     * indexing even on an idle phone. Each process that runs an engine calls this before starting one.
+     */
+    fun installBackgroundPriority() {
+        dev.ide.core.BackgroundThreads.lowerCurrentThread = {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT + 5)
+        }
+    }
+
     /** Heavy (file copy + project gen + JDT init) — call off the main thread. */
     fun bootstrap(context: Context): Session {
         val startNs = System.nanoTime()
@@ -63,11 +78,15 @@ object AndroidIde {
         // background index concurrency to stop provoking the 32-bit-ART torn-reference SIGSEGV (see RuntimeInfo).
         // `android.os.Process.is64Bit()` reports THIS process, not merely device capability (API 23+; minSdk 26).
         dev.ide.platform.RuntimeInfo.set32Bit(!android.os.Process.is64Bit())
+        installBackgroundPriority()
         initBuiltApks(context)
 
         // App-specific EXTERNAL storage (Android/data/<pkg>/files/codeassist)
         val home = appHomeDir(context).apply { mkdirs() }
         val manager = createProjectManager(context)
+        // The plugin sandbox (a second copy of the IDE, in its own process) shares this app's files, so anything
+        // below that writes app-wide state or speaks for the whole app is the real IDE's alone.
+        val sandbox = dev.ide.android.plugins.SandboxProcess.isSandbox(context)
 
         // Measure the forked-VM R8 heap ceiling once per app version, in the background, and cache it. The
         // Build Runtime settings use it as the heap slider's MAX (user scales down from the real device
@@ -79,14 +98,24 @@ object AndroidIde {
         // most once; non-destructive.
         runCatching { manager.importLegacyProjects() }
 
+        // Delete per-project cache folders that moved to the shared root in a later build. Off the main thread
+        // (it can delete hundreds of MB the first time), and the real IDE's job alone: the plugin sandbox shares
+        // these files.
+        if (!sandbox) {
+            Thread({ runCatching { manager.pruneStaleProjectCaches() } }, "stale-project-caches")
+                .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+                .start()
+        }
+
         val analytics = buildAnalytics(context, manager, home)
 
         // Crash breadcrumb: the 32-bit-ART SIGSEGV is a native fault, uncatchable in-process — so read what the
         // engine was doing if the PREVIOUS process died natively (via the OS exit reason), THEN arm the file for
         // this session's engine to write into. This is our only signal for that crash. See EngineBreadcrumb.
-        val crumbFile = File(home, "last-engine-op.log")
+        val crumbFile = File(if (sandbox) dev.ide.android.plugins.SandboxProcess.homeDir(home) else home, "last-engine-op.log")
         dev.ide.platform.EngineBreadcrumb.init(crumbFile.toPath())
-        reportPreviousNativeCrash(context, manager, analytics, dev.ide.platform.EngineBreadcrumb.readLast())
+        // Exit records are per app, not per process: in the sandbox they would be the real IDE's.
+        if (!sandbox) reportPreviousNativeCrash(context, manager, analytics, dev.ide.platform.EngineBreadcrumb.readLast())
 
         // Start with no project open (the picker is shown); opening one from it creates that project's engine
         // on demand. The download cache is shared across projects via the ProjectManager (sharedCachesRoot).
@@ -106,12 +135,25 @@ object AndroidIde {
         // reason as analytics: it is built from transport config the manager knows nothing about. An empty
         // URL or key leaves it unconfigured and the store falls back to the bundled catalog.
         manager.applicationContainer.registerServiceIfAbsent(STORE_CATALOG_SOURCE) { buildStoreSource() }
+        // 3.51.0 kept a Wireless debugging (adb) pairing key in the app's files; that install route is gone.
+        java.io.File(appContext.filesDir, "adb").takeIf { it.exists() }?.let { runCatching { it.deleteRecursively() } }
         // Sign-in and submissions. Built here too, and held so MainActivity can hand the OAuth deep link
         // straight to the instance the engine is using rather than a second one with no session in it.
         // OS notifications for the in-app center. Registered before the backend builds the center, which
         // resolves this port once.
         manager.applicationContainer.registerServiceIfAbsent(NOTIFICATION_PRESENTER) {
             AndroidNotificationPresenter(appContext)
+        }
+        // Reminders for someone who stopped using the app. The plugin sandbox is a second copy of the IDE over
+        // the same files, and what is built there says nothing about the user's own use.
+        if (!sandbox) {
+            ReturnReminders.attach(appContext)
+            manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.RETURN_NUDGE_HOST) { ReturnReminders }
+            ReturnReminders.flushEvents(appContext, analytics)
+            // The daily challenge: today's problem is out, and it closes soon with a streak on the line.
+            ChallengeReminders.attach(appContext)
+            manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.CHALLENGE_REMINDER_HOST) { ChallengeReminders }
+            ChallengeReminders.flushEvents(appContext, analytics)
         }
         val supabaseAccounts = buildStoreAccounts(appContext)
         val storeAccounts: dev.ide.store.StoreAccountService =
@@ -135,6 +177,34 @@ object AndroidIde {
         manager.applicationContainer.registerServiceIfAbsent(DAILY_CHALLENGE_SERVICE) {
             buildDailyChallenges(supabaseAccounts)
         }
+        // The "Get plugins" page: a public, read-only list, so it needs only the project config.
+        if (BuildConfig.SUPABASE_URL.isNotBlank() && BuildConfig.SUPABASE_KEY.isNotBlank()) {
+            manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.PLUGIN_DOWNLOAD_SERVICE) {
+                dev.ide.store.impl.SupabasePluginDownloads(
+                    BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_KEY,
+                    // A plugin built per ABI is offered as this device's build.
+                    deviceAbis = Build.SUPPORTED_ABIS?.toList().orEmpty(),
+                )
+            }
+        }
+        manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.PLUGIN_PACKAGES) {
+            dev.ide.android.plugins.AndroidPluginPackages(appContext)
+        }
+        // Learn: the lesson catalog (and later progress + discussions). Reads work signed out, so this needs
+        // only the project config; the session is used when there is one.
+        if (BuildConfig.SUPABASE_URL.isNotBlank() && BuildConfig.SUPABASE_KEY.isNotBlank()) {
+            manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.LEARN_REMOTE_SERVICE) {
+                dev.ide.store.impl.SupabaseLearnService(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_KEY, supabaseAccounts)
+            }
+        }
+        // CodeAssist Free AI rides on the same session: the proxy takes the user's access token as its key.
+        if (supabaseAccounts != null) {
+            manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.AI_CREDITS_SERVICE) {
+                dev.ide.store.impl.SupabaseAiCreditsService(
+                    BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_KEY, supabaseAccounts, proxyUrl = BuildConfig.AI_PROXY_URL,
+                )
+            }
+        }
         val backend = IdeServicesBackend(
             initial = null, manager = manager,
             buildRunnerFactory = { svc ->
@@ -150,29 +220,105 @@ object AndroidIde {
                 NotificationManagerCompat.from(appContext).areNotificationsEnabled()
             },
         )
+        // The owned layout renderer draws through Compose; the layout services hand its output to plugins as pixels.
+        val layoutFonts = androidx.compose.ui.text.font.createFontFamilyResolver(appContext)
+        backend.ownedLayoutRasterizer = dev.ide.core.backend.OwnedLayoutRasterizer { r, w, h ->
+            dev.ide.ui.editor.preview.rasterizeOwnedLayout(r, w, h, layoutFonts)
+        }
         // Process-wide uncaught-exception handler: report app_crash, keep the app alive behind the non-fatal
         // dialog for a worker-thread crash, and let the system kill the process for a main-thread one (its looper
         // is gone; swallowing it left a frozen process that Play counted as an ANR). See IdeServicesBackend.
-        backend.installCrashReporting(isFatal = { it === android.os.Looper.getMainLooper().thread })
+        backend.installCrashReporting(
+            isFatal = { it === android.os.Looper.getMainLooper().thread },
+            processUptimeMs = { android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis() },
+            // The sandbox exists to run a plugin that may crash: turning it off for that would defeat it.
+            guardAgainstPluginCrashes = !sandbox,
+        )
+        if (sandbox) {
+            // A crash in the sandbox goes back to the real IDE, where its developer is looking.
+            val plugin = manager.env.installedPlugins.firstOrNull()?.manifest
+            dev.ide.android.plugins.SandboxProcess.reportCrashesToHost(appContext, plugin?.name, plugin?.id)
+            // And so does everything its plugin logs, into the real IDE's Logs viewer.
+            plugin?.id?.let { dev.ide.android.plugins.SandboxProcess.relayPluginLogs(appContext, it) }
+            // "Run plugin in sandbox" again while this one is open swaps the new build in here, live.
+            dev.ide.android.plugins.SandboxProcess.listenForReloads(appContext) { apk ->
+                dev.ide.android.plugins.SandboxProcess.reloadPlugin(appContext, manager.env, apk)
+            }
+        } else {
+            // An installed plugin that crashed the last launch is off now; say so, and settle safe mode. See
+            // PluginCrashGuard.
+            backend.startPluginCrashSafety()
+            // A plugin that crashes the `:build` process is turned off the same way.
+            dev.ide.android.daemon.RemoteBuildRunner.pluginCrashHandler = { blamed ->
+                backend.suspendPluginAfterProcessCrash(blamed, "the build process")
+            }
+            // "Run plugin in sandbox": a second copy of the IDE for a plugin build, whose crashes land here.
+            manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.PLUGIN_SANDBOX) {
+                dev.ide.android.plugins.AndroidPluginSandbox(appContext) { report ->
+                    val froze = report.startsWith(dev.ide.android.plugins.SandboxProcess.STALL_REPORT_PREFIX)
+                    backend.showError(
+                        if (froze) "Plugin froze the sandbox" else "Plugin crashed the sandbox",
+                        report.lineSequence().firstOrNull().orEmpty(),
+                        report,
+                    )
+                }
+            }
+        }
+        // Main-thread stalls the user waited out (Play counts them as ANRs; exit records never see them), and
+        // the installed plugin whose code caused one.
+        (appContext.applicationContext as? android.app.Application)?.let { app ->
+            val pluginName = manager.env.installedPlugins.firstOrNull()?.manifest?.name
+            val pluginId = manager.env.installedPlugins.firstOrNull()?.manifest?.id
+            MainThreadWatchdog(
+                app,
+                report = { frames, durationMs, uptimeMs, fg -> backend.reportMainStall(frames, durationMs, uptimeMs, fg) },
+                // The sandbox ends itself at 3.5 s of blocked main thread, before the system's 5 s input timeout
+                // would record an ANR against the app in Play, and tells the real IDE where it was stuck.
+                stopAfterMs = if (sandbox) SANDBOX_STALL_STOP_MS else null,
+                onStop = { frames, stalledMs ->
+                    dev.ide.android.plugins.SandboxProcess.stopForStall(
+                        appContext, pluginName, frames, stalledMs, blamed = backend.blamePlugin(frames) != null,
+                        pluginId = pluginId,
+                    )
+                },
+            ).start()
+        }
         AndroidMemory.registerTrimHandler(appContext, backend)
-        // Plugins load once per process, so applying an installed plugin's change means starting again. Both
-        // halves of that are wired here, and only in the UI process: the restart itself, and the watch that
-        // notices a plugin app being installed, updated or uninstalled while the IDE is running (the `:build`
-        // and `:preview` processes stand up their own managers and have no screen to report it on).
-        manager.applicationContainer.registerServiceIfAbsent(APP_RESTARTER) { AppRestart(appContext) }
-        PluginPackageWatcher(appContext, ApkPluginSource(appContext), manager.pluginChanges).register()
+        // An installed plugin app's install, update and uninstall are taken up while the IDE runs, and the
+        // restart is what is left for a change that cannot be. Both are wired here, and only in the UI process
+        // (the `:build` and `:preview` processes stand up their own managers and have no screen to report it on).
+        // Not in the sandbox: a restart there would take the real IDE down too (it kills every process of the
+        // app), and the sandbox loads a plugin build, not installed plugin apps.
+        if (!sandbox) {
+            manager.applicationContainer.registerServiceIfAbsent(APP_RESTARTER) { AppRestart(appContext) }
+            PluginPackageWatcher(appContext, ApkPluginSource(appContext), manager) { id ->
+                // A plugin turned off for crashing that its developer just reinstalled is a new build: let the
+                // restart the Plugins screen now offers load it again, even at the same manifest version.
+                if (id in manager.pluginCrashGuard.crashSuspended()) manager.setDisabledPlugins(manager.disabledPlugins() - id)
+            }.register()
+        }
         // Notifications that arrived by push while no engine existed (see CodeAssistMessagingService).
         runCatching { backend.adoptHostNotifications(PendingPushes.drain(appContext)) }
         // Register this device for push. Off the main thread and best-effort: a launch that cannot reach
         // the backend is simply not push-reachable until the next one, and nothing the user is doing should
         // wait on it or fail because of it.
-        registerForPush(appContext, manager, storeAccounts)
+        if (!sandbox) registerForPush(appContext, manager, storeAccounts)
+        // Show the backend which build this is. Same terms as push: off the main thread, best-effort, silent.
+        if (!sandbox) startBuildAttestation(appContext, manager, storeAccounts)
         // cold_start: time the whole on-device bootstrap (asset copy + project load + engine init). Emitted
         // once per launch for users who consented; no-op otherwise. Also serves as the per-launch anchor.
         if (backend.diagnostics.analyticsConsent() == true) {
             backend.diagnostics.track(
                 dev.ide.analytics.Events.COLD_START,
                 mapOf("duration_ms" to ((System.nanoTime() - startNs) / 1_000_000).toString())
+            )
+        }
+
+        // The agent outlives the screen (a long turn, the Claude link): keep the process alive and say so.
+        if (!sandbox) {
+            AgentForeground.attach(
+                appContext, backend.agent,
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main),
             )
         }
 
@@ -224,7 +370,14 @@ object AndroidIde {
         // directory ART permits executing binaries from.
         val nativeLibDir = Paths.get(context.applicationInfo.nativeLibraryDir)
 
-        val projectsRoot = File(home, "projects").toPath()
+        // The plugin sandbox keeps its own home beside the real one (its projects, prefs and caches), sharing only
+        // the read-only toolchain copied above, and loads nothing but the plugin build it was started for.
+        val sandbox = dev.ide.android.plugins.SandboxProcess.isSandbox(context)
+        val sandboxPlugin = if (sandbox) dev.ide.android.plugins.SandboxProcess.currentApk(context)
+            ?.let { dev.ide.android.plugins.DevApkPluginSource(context, it) } else null
+        val managerHome = if (sandbox) dev.ide.android.plugins.SandboxProcess.homeDir(home).apply { mkdirs() } else home
+        if (sandbox) prepareSandboxHome(managerHome, sandboxPlugin?.manifest()?.id)
+        val projectsRoot = File(managerHome, "projects").toPath()
         // android.jar MUST stay first: ProjectManager.onDevice treats bootClasspath.first() as the SDK
         // android.jar. The desugar stubs ride alongside it as the platform.
         val bootClasspath = listOf(androidJar.absolutePath, coreLambdaStubs.absolutePath)
@@ -247,6 +400,11 @@ object AndroidIde {
         val appLogRuntimeJar = runCatching {
             copyAsset(context, "applog-runtime.jar", File(home, "applog-runtime.jar"))
         }.getOrNull()
+        // The bundled jars above (and the bundled kotlin-stdlib), already dexed at app build time, so a user's first
+        // build installs their dex instead of running D8 on them (see BundledDex). Best-effort like the jar.
+        val predexedJars = listOf("kotlin-stdlib", "applog-runtime").mapNotNull { name ->
+            runCatching { name to copyAsset(context, "predexed/$name.dex.zip", File(home, "predexed/$name.dex.zip")).toPath() }.getOrNull()
+        }.toMap()
         val appLogChannel = AppLogChannelImpl()
         // The legacy dex-based custom-view seam is gone (it D8-dexed the user's classes onto a DexClassLoader,
         // which Google Play's Device-and-Network-Abuse "DDL" scorer flags). Custom library AND project views are
@@ -302,6 +460,25 @@ object AndroidIde {
         // "Forward app logs" (Build Runtime page), default on — read lazily like the R8/dex knobs.
         val injectAppLogKey = settingsPrefix + BuiltInSettingsPages.INJECT_APP_LOG
         val appLogEnabledProvider = { managerRef.get()?.preference(injectAppLogKey)?.trim() != "false" }
+        // Prebuilt (already-dexed) library downloads for debug builds: the "Download prebuilt libraries" setting
+        // (Automatically / Wi-Fi only / Off), read per build. A hidden `dexPackUrl` pref points them at a staging
+        // repository instead (how a repository is tried on a device before publishing; "off" also disables).
+        val prebuiltKey = settingsPrefix + BuiltInSettingsPages.PREBUILT_LIBRARIES
+        val dexPackUrlKey = settingsPrefix + "dexPackUrl"
+        val connectivity = context.applicationContext.getSystemService(android.net.ConnectivityManager::class.java)
+        val dexPackUrlProvider: () -> String? = provider@{
+            val manager = managerRef.get()
+            when (manager?.preference(prebuiltKey)?.trim()) {
+                BuiltInSettingsPages.PREBUILT_OFF -> return@provider null
+                BuiltInSettingsPages.PREBUILT_WIFI ->
+                    if (runCatching { connectivity?.isActiveNetworkMetered }.getOrNull() != false) return@provider null
+            }
+            when (val v = manager?.preference(dexPackUrlKey)?.trim()) {
+                null, "" -> dev.ide.android.support.pack.LibraryPack.DEFAULT_BASE_URL
+                "off" -> null
+                else -> v
+            }
+        }
         // Kotlin compilation runs in a PERSISTENT forked VM (`dev.ide.android.fork`): a compile then gets a
         // heap above the app cap and its working set stays off the editor's heap. Unlike the R8/D8 forks the VM
         // is not per invocation — kotlinc's cost is dominated by warm state (the compiler's class-loading and
@@ -356,11 +533,13 @@ object AndroidIde {
         // home (`home`, above) IS `filesDir/codeassist` = legacyInternalHome. Never list the active home as a
         // legacy source — it would import a directory into itself. (In the normal external case they differ.)
         val activeHome = home.toPath()
-        val legacyDataDirs = listOf(legacyProjectsDir, legacyInternalHome)
+        val legacyDataDirs = if (sandbox) emptyList() else listOf(legacyProjectsDir, legacyInternalHome)
             .filter { java.nio.file.Files.exists(it) && it != activeHome }
         return ProjectManager.onDevice(
             projectsRoot, bootClasspath, nativeLibDir, debugKeystore.toPath(),
-            storageRoot = externalHome(context).toPath(),
+            // The sandbox's own: notifications, the store's installed list and feed cache live here, and none of
+            // the real IDE's may be read or changed from inside the sandbox.
+            storageRoot = if (sandbox) managerHome.toPath() else externalHome(context).toPath(),
             legacyDataDirs = legacyDataDirs,
             programInterpreter = programInterpreter,
             deviceApiLevel = Build.VERSION.SDK_INT,
@@ -368,6 +547,8 @@ object AndroidIde {
             appLogRuntimeJar = appLogRuntimeJar?.toPath(),
             appLogChannel = appLogChannel,
             appLogEnabledProvider = appLogEnabledProvider,
+            dexPackUrlProvider = dexPackUrlProvider,
+            predexedJars = predexedJars,
             customViewRuntime = previewRuntime,
             realViewRuntime = realViewRuntime,
             kotlinPluginLoader = kotlinPluginLoader,
@@ -378,8 +559,20 @@ object AndroidIde {
             // Plugins the user installed as separate apps. Discovery reads each plugin app's packaged
             // manifest through the package manager; only a plugin the user leaves enabled is loaded, off the
             // read-only APK the system already installed and optimised.
-            pluginSources = listOf(ApkPluginSource(context)),
+            pluginSources = if (sandbox) listOfNotNull(sandboxPlugin) else listOf(ApkPluginSource(context)),
             hostVersion = BuildConfig.VERSION_NAME,
+            // Plugins' private data (symlinks, nothing another app may read) goes in internal storage; the sandbox
+            // keeps its own, as it keeps its own home.
+            pluginPrivateDataRoot = File(context.filesDir, if (sandbox) "plugin-sandbox-home/plugin-private" else "plugin-private").toPath(),
+            // The Dart plugin kept its SDK and pub cache in `files/dart-plugin` before plugins had a private data
+            // directory. Claimed for it here, so a copy left by an uninstalled older Dart plugin is offered too.
+            legacyPluginDirs = if (sandbox) emptyMap() else mapOf(
+                "dev.codeassist.dart" to listOf(File(context.filesDir, "dart-plugin").toPath()),
+            ),
+            // Debug builds sign with this install's own key (private storage), so apps can be registered with
+            // Android's developer verification; an app installed with the old shared key keeps it for updates.
+            userDebugKeystore = File(context.filesDir, "signing/debug.keystore").toPath(),
+            installedSignerSha256 = { pkg -> InstalledSigner.sha256(context, pkg) },
         ).also {
             managerRef.set(it)
             it.applyMemoryMode()
@@ -561,7 +754,9 @@ object AndroidIde {
                     PendingPushes.storeToken(appContext, token)
                     // Also into the project manager's preferences, where the engine can read it: managing a
                     // topic subscription needs the token, and the engine has no access to this service's
-                    // own SharedPreferences.
+                    // own SharedPreferences. A token the engine already had is bound by the engine itself when
+                    // it restores the session (StoreBackend.adoptAccount), so only a new one is bound below.
+                    val newToken = runCatching { manager.preference("store.push.token") != token }.getOrDefault(true)
                     runCatching { manager.setPreference("store.push.token", token) }
                     Thread({
                         if (PendingPushes.tokenNeedsRegistering(appContext, token)) {
@@ -576,14 +771,40 @@ object AndroidIde {
                                 PendingPushes.markTokenRegistered(appContext, token)
                             }
                         }
-                        // Outside that gate on purpose. Registration is anonymous, so the device row carries
-                        // no account and a review decision addressed to one reaches nothing until this binds
-                        // them. A token that was already registered still needs binding, and a session that
-                        // was restored before FCM answered had no token to bind. A signed-out launch no-ops.
-                        runCatching { accounts.bindPushDevice(token) }
+                        // Registration is anonymous, so the device row carries no account and a review decision
+                        // addressed to one reaches nothing until it is bound. A session restored before FCM
+                        // answered found no token to bind, so a NEW token is bound here; a known one was bound
+                        // (once per token and account) by the engine. A signed-out launch no-ops.
+                        if (newToken) runCatching { accounts.bindPushDevice(token) }
                     }, "push-register").apply { isDaemon = true }.start()
                 }
         }
+    }
+
+    /**
+     * Register the Play Integrity attestor and make the launch's attestation.
+     *
+     * Off unless the build names a cloud project (`BuildConfig.PLAY_INTEGRITY_PROJECT`) and has a backend to
+     * tell. A launch with a stored session attests when that session is restored (StoreBackend.adoptAccount
+     * calls the attestor with the account), so only a signed-out launch is attested from here.
+     */
+    private fun startBuildAttestation(
+        appContext: Context,
+        manager: ProjectManager,
+        accounts: dev.ide.store.StoreAccountService,
+    ) {
+        val project = BuildConfig.PLAY_INTEGRITY_PROJECT.toLongOrNull() ?: return
+        if (!accounts.authAvailable()) return
+        val attestor = PlayIntegrityAttestor(
+            context = appContext,
+            accounts = accounts,
+            cloudProjectNumber = project,
+            signer = signingCertSha256(appContext)?.let(dev.ide.analytics.Signers::short).orEmpty(),
+            preference = manager::preference,
+            setPreference = manager::setPreference,
+        )
+        manager.applicationContainer.registerServiceIfAbsent(dev.ide.core.BUILD_ATTESTOR) { attestor }
+        if (!accounts.hasStoredSession()) attestor.attest(null)
     }
 
     private fun buildStoreAccounts(context: Context): dev.ide.store.impl.SupabaseAccountService? {
@@ -676,6 +897,7 @@ object AndroidIde {
             // Hides catalog items that need a newer IDE than this install.
             appBuild = BuildConfig.VERSION_CODE,
             mediaBaseUrl = BuildConfig.STORE_MEDIA_URL,
+            platform = "android",
         )
     }
 
@@ -779,14 +1001,14 @@ object AndroidIde {
                     trace?.let { put("threads", it.threadCount.toString()) }
                     main?.let {
                         put("main_state", it.state)
-                        put("main_frames", it.frames.joinToString("\n").take(1500))
+                        put("main_frames", it.frames.joinToString("\n").take(ANR_FRAMES_CHARS))
                         it.nativeFrames.ifEmpty { null }?.let { v -> put("main_native", v.joinToString(" < ").take(500)) }
                         it.firstOwnFrame?.let { v -> put("main_own_frame", v) }
                     }
                     holder?.let {
                         put("lock_holder", it.name)
                         put("lock_holder_state", it.state)
-                        put("lock_holder_frames", it.frames.joinToString("\n").take(1500))
+                        put("lock_holder_frames", it.frames.joinToString("\n").take(ANR_FRAMES_CHARS))
                         it.firstOwnFrame?.let { v -> put("lock_holder_own_frame", v) }
                     }
                     crumb?.let {
@@ -834,14 +1056,17 @@ object AndroidIde {
             initialConsent = manager.preference("analytics.consent") == "granted",
             queueFile = File(home, "analytics-queue.txt").toPath(),
             // Fewer, larger requests: every request is a metered log line on the Supabase plan, and the queue is
-            // written to disk on each event, so waiting longer to send loses nothing to a killed process. Leaving
-            // the screen flushes regardless (AndroidMemory).
-            batchSize = 50,
+            // written to disk on each event, so waiting longer to send loses nothing to a killed process. A partial
+            // batch goes at most every 10 minutes, including the flush on leaving the screen (AndroidMemory), so a
+            // short session's events ride along with a later send. At 50 events and a send on every screen exit
+            // this was ~21 requests per session.
+            batchSize = 100,
             flushIntervalMs = 120_000,
+            minSendGapMs = 10 * 60_000,
         )
         // Bridge the logging facade to analytics: caught ERROR logs become scrubbed `error_logged` events
         // (no messages/paths). No-ops while the service is disabled, and starts working on consent.
-        addSink(AnalyticsLogSink(service))
+        addSink(AnalyticsLogSink(service, ignore = { dev.ide.core.PluginSandbox.isRelayed(it) }))
         return service
     }
 
@@ -882,20 +1107,92 @@ object AndroidIde {
      * treats as a valid home — see `legacyInternalHome` / `importLegacyProjects`).
      */
     fun externalHome(context: Context): File {
+        resolvedExternalHome?.let { return it }
+        precreateExternalFilesDir(context)
         val external = context.getExternalFilesDir(null)
         if (external != null &&
             Environment.getExternalStorageState(external) == Environment.MEDIA_MOUNTED &&
             (external.isDirectory || external.mkdirs()) &&
             external.canWrite()
         ) {
+            resolvedExternalHome = external
             return external
         }
         return context.filesDir
     }
 
+    /**
+     * The usable external home, once found. Every later caller (there are dozens, some on the main thread)
+     * would otherwise take the context's directory lock and stat the volume again for an answer that does not
+     * change while the process lives. The internal fallback is not kept: storage that was not ready at the
+     * first ask may be by the next.
+     */
+    @Volatile private var resolvedExternalHome: File? = null
+
+    /**
+     * Creates `Android/data/<pkg>/files` before the platform is asked for it.
+     *
+     * `Context.getExternalFilesDir` creates the directory itself when it is missing, and does so while holding
+     * the one lock every directory getter of the context shares. On slow external storage that `mkdir` takes
+     * seconds, so a first launch that resolved the home on a worker thread froze the main thread the moment it
+     * asked the context for any other directory: an ANR with the main thread blocked in `getNoBackupFilesDir`
+     * and the worker inside `mkdirs`. Created here first, outside that lock, the platform's call only finds the
+     * directory there. A failure is left for the platform's own creation, which can also ask the storage
+     * service to make it.
+     */
+    private fun precreateExternalFilesDir(context: Context) {
+        runCatching {
+            val dir = expectedExternalFilesDir(context) ?: return
+            if (!dir.isDirectory) dir.mkdirs()
+        }
+    }
+
+    /** Where `getExternalFilesDir(null)` puts the app's files on the primary volume, worked out without asking
+     *  the context (and so without its lock); null when that volume is not mounted. */
+    internal fun expectedExternalFilesDir(context: Context): File? {
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return null
+        @Suppress("DEPRECATION") val volume = Environment.getExternalStorageDirectory() ?: return null
+        return File(volume, "Android/data/${context.packageName}/files")
+    }
+
     /** The whole CodeAssist app directory (`<external-files>/codeassist`): projects, the SDK `android.jar`,
      *  the debug keystore, the kotlinc home, shared caches. This is the root surfaced to file managers. */
+    /**
+     * How long the sandbox's main thread may stay blocked before the sandbox ends itself. Android's input ANR is at
+     * 5 s; the watchdog's measure runs up to one 500 ms tick long, so this stops after 3 to 3.5 s real.
+     */
+    private const val SANDBOX_STALL_STOP_MS = 3_500L
+
     fun appHomeDir(context: Context): File = File(externalHome(context), "codeassist")
+
+    /**
+     * Seed a sandbox home's preferences before its project manager reads them: the plugin under test counts as
+     * accepted (it is the developer's own build, and the sandbox exists to run it), the first-launch sheets count
+     * as seen, analytics stays off, and builds run in-process, since the `:build` daemon belongs to the real IDE.
+     * Only keys not already set are written, so a choice made inside the sandbox sticks.
+     */
+    private fun prepareSandboxHome(home: File, pluginId: String?) {
+        runCatching {
+            val file = File(home, "prefs.properties")
+            val props = java.util.Properties()
+            if (file.isFile) file.inputStream().use { props.load(it) }
+            fun default(key: String, value: String) { if (props.getProperty(key) == null) props.setProperty(key, value) }
+            default("onboarding.seen", "true")
+            default("migration.acknowledged", "true")
+            default("learn.tourOffered", "true")
+            // Home's one-off cards: nothing to recover into a sandbox, and no season to dress it up for.
+            default("legacy.recovery.seen", "true")
+            default("seasonal.halloween.answeredAt", System.currentTimeMillis().toString())
+            default("seasonal.winter.answeredAt", System.currentTimeMillis().toString())
+            default("analytics.consent", "denied")
+            default("settings.${dev.ide.core.settings.BuiltInSettingsPages.BUILD_RUNTIME}.${dev.ide.core.settings.BuiltInSettingsPages.SEPARATE_PROCESS}", "false")
+            if (pluginId != null) {
+                val consented = props.getProperty("plugins.consented").orEmpty().split(',').filter { it.isNotBlank() }.toSet()
+                props.setProperty("plugins.consented", (consented + pluginId).sorted().joinToString(","))
+            }
+            file.outputStream().use { props.store(it, "CodeAssist plugin sandbox") }
+        }
+    }
 
     /**
      * Point [dev.ide.android.support.BuiltApks] at its ledger, in every process that builds or installs (the IDE

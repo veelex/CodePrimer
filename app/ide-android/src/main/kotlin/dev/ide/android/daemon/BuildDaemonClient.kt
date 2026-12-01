@@ -21,6 +21,7 @@ class BuildDaemonClient(
     private val onStatus: (status: String, moduleName: String, elapsedMs: Long) -> Unit = { _, _, _ -> },
     private val onStep: (name: String, status: String) -> Unit = { _, _ -> },
     private val onLog: (message: String) -> Unit = {},
+    private val onLogLine: (message: String, level: Int, task: String, timeLabel: String, timestampMs: Long) -> Unit = { _, _, _, _, _ -> },
     private val onDiagnostic: (severity: String, message: String, kind: String, source: String, file: String?, line: Int, column: Int, detail: String?, task: String?) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     private val onRunConsole: (runId: Int, moduleName: String, mainClass: String, phase: Int, acceptsInput: Boolean, hasExit: Boolean, exitCode: Int) -> Unit = { _, _, _, _, _, _, _ -> },
     private val onConsoleChunk: (runId: Int, text: String, kind: Int) -> Unit = { _, _, _ -> },
@@ -28,7 +29,9 @@ class BuildDaemonClient(
         { _, _, _, _, _ -> },
     private val onPermission: (reqId: Int, category: String, detail: String) -> Unit = { _, _, _ -> },
     /** The daemon installed an android-app APK; launch it here in the UI process (foreground-activity rules). */
-    private val onLaunchPackage: (packageName: String) -> Unit = {},
+    private val onLaunchPackage: (packageName: String, extras: android.os.Bundle?) -> Unit = { _, _ -> },
+    /** The daemon built a plugin for "Run plugin in sandbox"; start the sandbox here in the UI process. */
+    private val onLaunchPluginSandbox: (apkPath: String) -> Unit = {},
     /** The daemon's install needs the user to confirm; start the OS confirmation here in the UI process. */
     private val onInstallConfirm: (confirm: android.content.Intent) -> Unit = {},
     /** One forwarded app-log (Logcat) line; [level] is a UiLogLevel ordinal. */
@@ -40,6 +43,8 @@ class BuildDaemonClient(
     private val onConnected: () -> Unit = {},
     /** The daemon died; [pid] is the process that died (-1 when it never reported one), for its OS death record. */
     private val onDeath: (pid: Int) -> Unit = {},
+    /** The binding dropped (the service went away) without a death notice: the daemon can no longer be reached. */
+    private val onDisconnected: () -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val log = Log.logger("ide.daemon")
@@ -66,6 +71,8 @@ class BuildDaemonClient(
             onStatus.invoke(status ?: "", moduleName ?: "", elapsedMs)
         override fun onStep(name: String?, status: String?) = onStep.invoke(name ?: "", status ?: "")
         override fun onLog(message: String?) = onLog.invoke(message ?: "")
+        override fun onLogLine(message: String?, level: Int, task: String?, timeLabel: String?, timestampMs: Long) =
+            onLogLine.invoke(message ?: "", level, task ?: "", timeLabel ?: "", timestampMs)
         override fun onDiagnostic(severity: String?, message: String?, kind: String?, source: String?, file: String?, line: Int, column: Int, detail: String?, task: String?) =
             onDiagnostic.invoke(severity ?: "", message ?: "", kind ?: "", source ?: "", file, line, column, detail, task)
         override fun onRunConsole(runId: Int, moduleName: String?, mainClass: String?, phase: Int, acceptsInput: Boolean, hasExit: Boolean, exitCode: Int) =
@@ -76,7 +83,8 @@ class BuildDaemonClient(
             onRunFrame.invoke(runId, path ?: return, width, height, seq)
         }
         override fun onPermission(reqId: Int, category: String?, detail: String?) = onPermission.invoke(reqId, category ?: "", detail ?: "")
-        override fun onLaunchPackage(packageName: String?) = onLaunchPackage.invoke(packageName ?: "")
+        override fun onLaunchPackage(packageName: String?, extras: android.os.Bundle?) = onLaunchPackage.invoke(packageName ?: "", extras)
+        override fun onLaunchPluginSandbox(apkPath: String?) = onLaunchPluginSandbox.invoke(apkPath ?: "")
         override fun onInstallConfirm(confirm: android.content.Intent?) {
             onInstallConfirm.invoke(confirm ?: return)
         }
@@ -105,12 +113,17 @@ class BuildDaemonClient(
         override fun onServiceDisconnected(name: ComponentName?) {
             log.warn("ui(pid=${Process.myPid()}): daemon disconnected")
             daemon = null
+            onDisconnected()
         }
     }
 
     @Volatile
     var isBound: Boolean = false
         private set
+
+    /** Whether a live daemon binder is held right now. A bound client can be without one: between a disconnect and
+     *  the system's reconnect, calls such as [open] are silently dropped, so a caller must not count on them. */
+    val hasDaemon: Boolean get() = daemon != null
 
     /** Bind the daemon; [onReady] runs once connected, with the live [IBuildDaemon]. */
     fun bind(onReady: (IBuildDaemon) -> Unit) {
@@ -140,4 +153,23 @@ class BuildDaemonClient(
     fun answerPermission(id: Int, decision: Int) = runCatching { daemon?.answerPermission(id, decision) }
     fun clearAppLog() = runCatching { daemon?.clearAppLog() }
     fun unbind() = runCatching { isBound = false; appContext.unbindService(connection) }
+
+    /** Kill the build process. For one that went silent: a hung process keeps serving the same dead service, so
+     *  unbinding or rebinding only reconnects to it. Its death reaches [onDeath], and the system restarts the
+     *  service for the binding that is still held. A no-op without a known pid, or for this process itself. */
+    fun killDaemon(): Boolean {
+        val pid = daemonPid
+        if (pid <= 0 || pid == Process.myPid()) return false
+        runCatching { Process.killProcess(pid) }
+        log.warn("ui(pid=${Process.myPid()}): killed the unresponsive build process (pid=$pid)")
+        return true
+    }
+
+    /** Drop the binding and bind afresh: a new connection to a new service instance, which also resets the system's
+     *  restart back-off for a service that kept dying. [onReady] runs once the new connection is up. */
+    fun rebind(onReady: (IBuildDaemon) -> Unit = {}) {
+        unbind()
+        daemon = null
+        bind(onReady)
+    }
 }

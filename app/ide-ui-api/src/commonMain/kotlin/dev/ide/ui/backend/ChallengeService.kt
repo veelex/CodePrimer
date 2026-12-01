@@ -1,5 +1,8 @@
 package dev.ide.ui.backend
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+
 /**
  * The daily coding challenge seam.
  *
@@ -108,7 +111,58 @@ data class UiChallengeBoard(
     val total: Int = 0,
     val rows: List<UiChallengeRank> = emptyList(),
     val you: UiChallengeRank? = null,
+    /** Whether the rows' solutions can be opened: the day is over, or the viewer has solved it. */
+    val solutionsOpen: Boolean = false,
 )
+
+/** One ranked player's accepted code for a day, with what the judge measured about it. */
+data class UiChallengeSolutionEntry(
+    val rank: Int,
+    val handle: String,
+    val displayName: String,
+    val avatarUrl: String? = null,
+    val score: Int,
+    val language: UiChallengeLanguage,
+    val timeClass: String,
+    val spaceClass: String,
+    /** How many classes above the declared optimum; 0 is optimal. */
+    val timeSteps: Int = 0,
+    val spaceSteps: Int = 0,
+    val runtimeNs: Long,
+    val allocBytes: Long,
+    val solveMs: Long,
+    val attempts: Int,
+    val source: String,
+    val growthExponent: Double? = null,
+    val growth: List<UiGrowthPoint> = emptyList(),
+    val testsPassed: Int = 0,
+    val testsTotal: Int = 0,
+    val isYou: Boolean = false,
+)
+
+/** Why a solution could not be opened. */
+enum class UiSolutionLock { None, SignIn, SolveFirst, NotFound, Offline }
+
+/**
+ * A leaderboard solution and, when the viewer has one of their own for the same day, theirs beside it.
+ *
+ * [referenceGrowth] is the reference solution's curve at [solution]'s sizes, so the chart reads the same way
+ * the result sheet does.
+ */
+data class UiChallengeSolution(
+    val date: String = "",
+    val lock: UiSolutionLock = UiSolutionLock.Offline,
+    val title: String? = null,
+    val optimalTime: String? = null,
+    val optimalSpace: String? = null,
+    /** True when the judge counted operations instead of timing, so runtimes are estimates. */
+    val counted: Boolean = false,
+    val referenceGrowth: List<UiGrowthPoint> = emptyList(),
+    val solution: UiChallengeSolutionEntry? = null,
+    val you: UiChallengeSolutionEntry? = null,
+) {
+    val open: Boolean get() = lock == UiSolutionLock.None && solution != null
+}
 
 data class UiChallengeStreak(
     val current: Int = 0,
@@ -198,6 +252,49 @@ data class UiLocalRun(
     val passed: Boolean get() = compiled && outcomes.isNotEmpty() && outcomes.all { it.passed }
 }
 
+/** The judge's steps, in the order it takes them. */
+enum class UiJudgeStep(val wire: String) {
+    Claim("claim"), Load("load"), Boot("boot"), Compile("compile"), Tests("tests"), Measure("measure"), Record("record");
+
+    companion object {
+        fun of(wire: String): UiJudgeStep? = entries.firstOrNull { it.wire == wire }
+    }
+}
+
+enum class UiJudgeStepState { Waiting, Running, Done, Failed }
+
+/**
+ * Where one step of a judgement stands.
+ *
+ * [detail] is what the judge said about it, keyed as it sent it: `compilerMs` (compile); `total`, `passed`
+ * and `jvmReadyMs` (tests); `sizes`, `counted`, `n`, `ops`, `index`, `of`, `jvmReadyMs` and `measured` (measure).
+ */
+data class UiJudgeStepStatus(
+    val step: UiJudgeStep,
+    val state: UiJudgeStepState = UiJudgeStepState.Waiting,
+    /** The step's own duration on the server, once it has finished. */
+    val ms: Long? = null,
+    /** When the device heard the step start (epoch ms), so a running step can show a live timer. */
+    val startedAtMs: Long? = null,
+    val detail: Map<String, String> = emptyMap(),
+)
+
+/**
+ * A judgement in progress, step by step, as [ChallengeService.judging] reports it.
+ *
+ * [live] is false when the judge cannot report steps as it goes (an older server, or a platform whose socket
+ * delivers the answer all at once): the display then shows the steps as one indeterminate wait.
+ */
+data class UiJudgeProgress(
+    val language: UiChallengeLanguage,
+    val steps: List<UiJudgeStepStatus> = UiJudgeStep.entries.map { UiJudgeStepStatus(it) },
+    val startedAtMs: Long = 0,
+    val live: Boolean = false,
+    val finished: Boolean = false,
+) {
+    fun of(step: UiJudgeStep): UiJudgeStepStatus = steps.first { it.step == step }
+}
+
 interface ChallengeService {
     fun challengesAvailable(): Boolean = false
 
@@ -212,6 +309,12 @@ interface ChallengeService {
     suspend fun profile(): UiChallengeProfile = UiChallengeProfile()
 
     /**
+     * [handle]'s ranked solution for [date] (blank is today). The server decides whether the viewer may see
+     * it: the day is over, or they have solved it themselves.
+     */
+    suspend fun solution(date: String?, handle: String): UiChallengeSolution = UiChallengeSolution(date = date.orEmpty())
+
+    /**
      * Compiles and runs [source] against the published samples on this device.
      *
      * Fast, unscored, and entirely local. The samples are public, so nothing is revealed by checking
@@ -222,6 +325,13 @@ interface ChallengeService {
         source: String,
         problem: UiChallengeProblem,
     ): UiLocalRun = UiLocalRun()
+
+    /**
+     * The submission being judged, step by step, while [submit] runs, and the last one's steps after it
+     * returns (with [UiJudgeProgress.finished] set) so the verdict can show how it was reached. Null before
+     * the first submission.
+     */
+    val judging: StateFlow<UiJudgeProgress?> get() = MutableStateFlow(null)
 
     /** Sends the solution for judging. The server decides; this call only reports what it decided. */
     suspend fun submit(date: String, language: UiChallengeLanguage, source: String): UiChallengeVerdict =

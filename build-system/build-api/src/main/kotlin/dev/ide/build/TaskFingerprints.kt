@@ -9,7 +9,6 @@ import java.nio.file.Paths
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.stream.Collectors
 
 /*
  * The implementations of [TaskInputs] and [TaskOutputs] every task uses. They live here, beside the
@@ -38,6 +37,19 @@ private fun MessageDigest.putFileContent(path: Path) {
  * written moments ago) can change again without its timestamp moving on a coarse-grained filesystem, so it
  * is hashed again until it has been stable for the whole window.
  */
+/**
+ * A file's SHA-256 from the host's own code, for a JVM that computes it slowly.
+ *
+ * The digest above is Java, which a compiling JVM turns into a few machine instructions a byte. A JVM that
+ * only interprets (the one an iOS app may embed) runs it at under two megabytes a second, so fingerprinting
+ * `android.jar` alone took a quarter of a minute of a build. Such a host sets [sha256] to its platform's
+ * implementation; it must return the same 32 bytes, or null to have the file hashed here.
+ */
+object NativeFileHash {
+    @Volatile
+    var sha256: ((Path) -> ByteArray?)? = null
+}
+
 private object FileDigests {
     private const val RACY_WINDOW_MS = 2_000L
     private const val MAX_ENTRIES = 100_000
@@ -54,8 +66,8 @@ private object FileDigests {
     private val entries = ConcurrentHashMap<String, Entry>()
 
     /** The content digest of the regular file at [path], or null when it is missing or not a regular file. */
-    fun digestOf(path: Path): ByteArray? {
-        val attrs = runCatching { Files.readAttributes(path, BasicFileAttributes::class.java) }.getOrNull()
+    fun digestOf(path: Path, known: BasicFileAttributes? = null): ByteArray? {
+        val attrs = known ?: runCatching { Files.readAttributes(path, BasicFileAttributes::class.java) }.getOrNull()
         if (attrs == null || !attrs.isRegularFile) return null
         val key = path.toAbsolutePath().normalize().toString()
         val size = attrs.size()
@@ -74,6 +86,7 @@ private object FileDigests {
     }
 
     private fun hash(path: Path): ByteArray? = runCatching {
+        NativeFileHash.sha256?.invoke(path)?.let { return@runCatching it }
         val md = sha256()
         val buf = ByteArray(BUFFER_SIZE)
         Files.newInputStream(path).use { input ->
@@ -87,12 +100,30 @@ private object FileDigests {
     }.getOrNull()
 }
 
+/**
+ * Every regular file under [dir], in path order. The walk hands over each file's attributes as it lists it, and
+ * the digest lookup reuses them: one stat per file where listing, filtering and looking up each took their own.
+ * On a phone's storage that is most of what an up-to-date check of a few thousand files costs.
+ */
 private fun MessageDigest.putDirContent(dir: Path) {
     if (!Files.isDirectory(dir)) return
-    val files = runCatching {
-        Files.walk(dir).use { s -> s.filter { Files.isRegularFile(it) }.sorted().collect(Collectors.toList()) }
-    }.getOrDefault(emptyList())
-    for (f in files) putFileContent(f)
+    val files = ArrayList<Pair<Path, BasicFileAttributes?>>()
+    runCatching {
+        Files.walkFileTree(dir, object : java.nio.file.SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): java.nio.file.FileVisitResult {
+                // A link is listed with its own attributes, not its target's: leave those to the lookup.
+                if (attrs.isRegularFile) files.add(file to attrs) else if (attrs.isSymbolicLink) files.add(file to null)
+                return java.nio.file.FileVisitResult.CONTINUE
+            }
+            override fun visitFileFailed(file: Path, exc: java.io.IOException) = java.nio.file.FileVisitResult.CONTINUE
+        })
+    }.onFailure { files.clear() }
+    files.sortBy { it.first }
+    for ((file, attrs) in files) {
+        val digest = FileDigests.digestOf(file, attrs) ?: continue
+        put(file.toString())
+        update(digest)
+    }
 }
 
 /**

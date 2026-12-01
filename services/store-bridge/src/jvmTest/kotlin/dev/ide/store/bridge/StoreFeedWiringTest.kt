@@ -129,6 +129,22 @@ class StoreFeedWiringTest {
         assertEquals(mapped.items.map { it.id }.distinct().size, mapped.items.size, "ids must be unique")
     }
 
+    /**
+     * Two sections sharing an id map to ONE section.
+     *
+     * The feed screen emits its lazy items per section, keyed on the section id, so a repeated id is the same
+     * key twice in one list: the same measure-pass crash as a repeated row, and one no per-list guard catches.
+     */
+    @Test
+    fun twoSectionsSharingAnIdYieldOneSection() {
+        val feed = assertNotNull(StoreFeedParser.parse(fixture("explore-populated.json")))
+        val doubled = feed.copy(sections = feed.sections + feed.sections.first())
+        val ui = StoreFeedMapper.toUi(doubled, emptyMap())
+        val plain = StoreFeedMapper.toUi(feed, emptyMap())
+        assertEquals(plain.sections.map { it.id }, ui.sections.map { it.id }, "the repeated section must not reach the UI")
+        assertEquals(ui.sections.map { it.id }.distinct().size, ui.sections.size, "section ids must be unique")
+    }
+
     /** The chart's meta line reads off `metric`, so it has to reach the UI model. */
     @Test
     fun chartMetricReachesTheUiModel() {
@@ -215,6 +231,34 @@ class StoreFeedWiringTest {
         val item = ui.sections.filterIsInstance<UiFeedSection.Catalogue>().single().items.single()
         assertEquals("withicon/1.0.0/icon.png", item.iconPath)
         assertEquals("file", item.iconId, "no published icon must still leave a usable glyph fallback")
+    }
+
+    /**
+     * The plugins a project needs reach the UI model and the install payload: the store page offers them
+     * before the install, and the engine refuses an install that would unpack a project it cannot open.
+     */
+    @Test
+    fun thePluginsAProjectNeedsReachTheUiModelAndThePayload() {
+        val json = """
+        {"version":3,"mode":"sparse","storeState":{"publishedProjectCount":1},
+         "sections":[{"type":"catalogue","id":"everything","title":"All","order":"recency","items":[
+           {"id":"flutterapp","kind":"community","title":"Flutter app","summary":"s","category":"android",
+            "storagePath":"flutterapp/1.0.0/p.zip","requiredPlugins":["dev.codeassist.dart"]}
+         ]}]}
+        """.trimIndent()
+        val feed = assertNotNull(StoreFeedParser.parse(json))
+        assertEquals(listOf("dev.codeassist.dart"), feed.allItems.single().requiredPlugins, "the parser dropped it")
+        val item = StoreFeedMapper.toUi(feed, emptyMap()).sections.filterIsInstance<UiFeedSection.Catalogue>().single().items.single()
+        assertEquals(listOf("dev.codeassist.dart"), item.requiredPlugins)
+        assertEquals(listOf("dev.codeassist.dart"), StoreInstaller.Payload.of(feed.allItems.single())?.requiredPlugins)
+    }
+
+    /** Nearly every project needs no plugin, and the key is absent for it: that reads as an empty list. */
+    @Test
+    fun aProjectThatNeedsNoPluginSaysSo() {
+        val feed = assertNotNull(StoreFeedParser.parse(fixture("explore-sparse.json")))
+        assertTrue(feed.allItems.isNotEmpty())
+        assertTrue(feed.allItems.all { it.requiredPlugins.isEmpty() })
     }
 
     /** A project that published no icon says so, rather than reporting an empty path. */

@@ -51,8 +51,12 @@ class AndroidApiFloorTest {
     /** `.transferTo(x)` with a single argument (no comma before the closing parenthesis). */
     private val TRANSFER_TO_ONE_ARG = Regex("""\.transferTo\([^,()]*\)""")
 
+    /** `Path.of(` as a name of its own, not the tail of a longer one. */
+    private val PATH_OF = Regex("""(?<![A-Za-z0-9_])Path\.of\(""")
+
     private val rules = listOf(
-        Rule("Path.of", "API 34", "Paths.get(...)") { "Path.of(" in it },
+        // Not a longer name ending in `Path` (`LibraryResourcePath.of(`), which is the project's own factory.
+        Rule("Path.of", "API 34", "Paths.get(...)") { PATH_OF.containsMatchIn(it) },
         Rule("Files.readString", "no Android release at all", "path.readText() / Files.readAllBytes") {
             "Files.readString(" in it
         },
@@ -72,6 +76,10 @@ class AndroidApiFloorTest {
         Rule("Stream.toList", "API 34", "collect(Collectors.toList())") { line ->
             val bare = line.replace("Collectors.toList()", "")
             ".toList()" in bare && listOf("Files.list(", "Files.walk(", "Files.find(").any { it in bare }
+        },
+        // Not a JDK method itself: the MCP SDK's default lookup, which goes through ServiceLoader.findFirst().
+        Rule("McpJsonDefaults (ServiceLoader.findFirst)", "API 34", "McpJson.mapper / McpJson.schemaValidator") {
+            "McpJsonDefaults" in it
         },
     )
 
@@ -159,6 +167,7 @@ class AndroidApiFloorTest {
             "test", "commonTest", "jvmTest", "androidTest", "desktopTest", "iosTest", "iosSimulatorArm64Test",
             "iosArm64Test", "androidUnitTest", "androidInstrumentedTest", "jvmSharedTest",
             "desktopMain",             // the desktop shell's half of a Compose target: never on a device
+            "desktopPatch",            // :ide-embedded's java.desktop patch, for the JVM inside the iOS app
             "iosMain", "iosArm64Main", "iosSimulatorArm64Main", // no JDK to call
             "nativeMain", "nativeTest",
         )

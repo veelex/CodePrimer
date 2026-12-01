@@ -6,6 +6,7 @@ import dev.ide.build.BuildLogLevel
 import dev.ide.build.BuildSeverity
 import dev.ide.build.DiagnosticKind
 import dev.ide.build.DiagnosticLocation
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -51,6 +52,11 @@ class BuildLoggingTest {
         assertEquals(BuildLogLevel.WARN, ToolLog.levelOf("w: unused parameter"))
         assertEquals(BuildLogLevel.WARN, ToolLog.levelOf("/a/Main.java:4: warning: deprecated"))
         assertEquals(BuildLogLevel.ERROR, ToolLog.levelOf("1. ERROR in /a/Main.java (at line 4)"))
+        // A source generator names itself first. These were DEBUG, so a failed KSP run showed no reason at all.
+        assertEquals(BuildLogLevel.ERROR, ToolLog.levelOf("ksp error: Cannot find setter for field 'x'"))
+        assertEquals(BuildLogLevel.ERROR, ToolLog.levelOf("ksp exception: java.lang.OutOfMemoryError"))
+        assertEquals(BuildLogLevel.WARN, ToolLog.levelOf("ksp warning: schema not exported"))
+        assertEquals(BuildLogLevel.DEBUG, ToolLog.levelOf("ksp: building"))
         // The chatter a tool prints around its problems is real but not news.
         assertEquals(BuildLogLevel.DEBUG, ToolLog.levelOf("D8 (in-process) dexed 41 input(s) -> ext"))
         assertEquals(BuildLogLevel.DEBUG, ToolLog.levelOf("processing /home/me/project/errors/Foo.kt"))
@@ -124,5 +130,24 @@ class BuildLoggingTest {
 
         assertTrue(entries.all { it.level == BuildLogLevel.DEBUG }, "$entries")
         assertFalse(entries.any { "at com.android" in it.message }, "frames are dropped, not demoted: $entries")
+    }
+
+    @Test fun aLongStepSaysItIsStillRunningUntilItReturns() {
+        val entries = java.util.Collections.synchronizedList(mutableListOf<BuildLogEntry>())
+        val ctx = SimpleTaskContext(onLog = { entries.add(it) })
+
+        val result = runBlocking { ctx.withHeartbeat("Compiling Kotlin", everyMs = 40) { Thread.sleep(300); 42 } }
+
+        assertEquals(42, result)
+        val beats = entries.filter { it.message.startsWith("Compiling Kotlin: still running (") }
+        assertTrue(beats.size >= 2, "$entries")
+        assertTrue(beats.all { it.level == BuildLogLevel.INFO }, "$beats")
+        Thread.sleep(150)
+        assertEquals(beats.size, entries.count { "still running" in it.message }, "the heartbeat stops with the step")
+    }
+
+    @Test fun elapsedTimeReadsAsMinutesAndSeconds() {
+        assertEquals("45s", formatElapsed(45_000_000_000))
+        assertEquals("2m 05s", formatElapsed(125_000_000_000))
     }
 }

@@ -15,6 +15,10 @@ import dev.ide.store.bridge.StoreReviews
 import dev.ide.store.bridge.StoreSearchPaging
 import dev.ide.store.bridge.StoreSubmissions
 import dev.ide.store.bridge.storeIo
+import kotlinx.coroutines.async
+import dev.ide.store.bridge.StoreUpdates
+import dev.ide.store.bridge.StoreUpdater
+import dev.ide.store.bridge.StoreBaselines
 import dev.ide.ui.backend.StoreService
 import dev.ide.ui.backend.UiStoreCatalog
 import dev.ide.ui.backend.UiStoreInstallResult
@@ -254,6 +258,22 @@ internal class StoreBackend(
 
     override suspend fun screenshotFile(storagePath: String): String? = media.screenshot(storagePath)
 
+    /**
+     * Home's announcements, kept on disk beside the feed and refreshed at most every few hours (see
+     * [dev.ide.store.bridge.AnnouncementCache]). Signed in means a stored session, which is known without the
+     * network and so does not change between a cold start's first frame and its restored session.
+     */
+    private val announcements = dev.ide.store.bridge.AnnouncementCache(
+        source = source,
+        cachePath = { ctx.manager?.storageRoot?.let { java.io.File(it.toFile(), "store/home-announcements.json").absolutePath } },
+        signedIn = { runCatching { accounts.hasStoredSession() }.getOrDefault(false) },
+    )
+
+    override suspend fun homeAnnouncements(localeTag: String, allowNetwork: Boolean): List<dev.ide.ui.backend.UiAnnouncement> =
+        announcements.announcements(localeTag, allowNetwork)
+
+    override suspend fun announcementImage(src: String): String? = media.announcementImage(src)
+
     override suspend fun avatarFile(url: String): String? = media.avatar(url)
 
     // ---- publisher profiles ----
@@ -272,6 +292,7 @@ internal class StoreBackend(
                         verified = p.verified,
                         followers = p.followers,
                         following = p.following,
+                        joinedAt = p.joinedAt,
                         projectCount = p.projectCount,
                         totalInstalls = p.totalInstalls,
                         totalLikes = p.totalLikes,
@@ -331,6 +352,17 @@ internal class StoreBackend(
 
     override fun reviewsAvailable(): Boolean = reviewState.available()
 
+    override fun translationAvailable(): Boolean = reviewState.translationAvailable()
+
+    override suspend fun translateListing(itemId: String, target: String): dev.ide.ui.backend.UiTranslation =
+        withContext(storeIo) { reviewState.translateListing(itemId, target) }
+
+    override suspend fun translateReview(
+        itemId: String,
+        authorId: String,
+        target: String,
+    ): dev.ide.ui.backend.UiTranslation = withContext(storeIo) { reviewState.translateReview(itemId, authorId, target) }
+
     override suspend fun reviews(
         itemId: String,
         sort: dev.ide.ui.backend.UiReviewSort,
@@ -376,6 +408,12 @@ internal class StoreBackend(
         detail: String?,
     ): String? = withContext(storeIo) { reviewState.reportItem(itemId, reason, detail) }
 
+    override suspend fun reportPublisher(
+        handle: String,
+        reason: dev.ide.ui.backend.UiReportReason,
+        detail: String?,
+    ): String? = withContext(storeIo) { reviewState.reportPublisher(handle, reason, detail) }
+
     override suspend fun setReviewHidden(itemId: String, authorId: String, hidden: Boolean): String? =
         withContext(storeIo) { reviewState.setHidden(itemId, authorId, hidden) }
 
@@ -409,7 +447,11 @@ internal class StoreBackend(
      * account has never published.
      */
     private fun adoptAccount(account: dev.ide.store.StoreAccount): dev.ide.store.StoreAccount {
-        bindPushDevice()
+        bindPushDevice(account.userId)
+        // Likewise the host's: which build this account is being used from (see BuildAttestor).
+        runCatching {
+            ctx.manager?.applicationContainer?.getServiceOrNull(dev.ide.core.BUILD_ATTESTOR)?.attest(account.userId)
+        }
         // The profile half is shared with the iOS host: the fields it fills in (the handle, the name, and
         // whether this account moderates) are the same wherever the app runs, and the device binding
         // above is the only part that is this host's.
@@ -422,9 +464,16 @@ internal class StoreBackend(
      * Silent and idempotent. The token is written by the host when FCM hands it over, which can be after
      * a session is restored, so this is also called from the host once the token exists.
      */
-    internal fun bindPushDevice() {
-        val token = ctx.manager?.preference(PUSH_TOKEN_PREF) ?: return
-        runCatching { accounts.bindPushDevice(token) }
+    internal fun bindPushDevice(userId: String) {
+        val manager = ctx.manager ?: return
+        val token = manager.preference(PUSH_TOKEN_PREF) ?: return
+        // Once per (token, account), not per launch: a session is restored on every cold start, and on a
+        // phone that kills the IDE while the user runs their app that was hundreds of identical binds a day.
+        // Only a confirmed bind is remembered; `false` means the device row is not registered yet.
+        val pair = "$token|$userId"
+        if (manager.preference(PUSH_BOUND_PREF) == pair) return
+        val bound = runCatching { accounts.bindPushDevice(token) }.getOrNull()
+        if ((bound as? dev.ide.store.StoreResult.Ok)?.value == true) manager.setPreference(PUSH_BOUND_PREF, pair)
     }
 
     override fun authProviders(): List<String> = accountState.authProviders()
@@ -446,7 +495,14 @@ internal class StoreBackend(
 
     override fun completeSignIn(redirect: String) = accountState.completeSignIn(redirect)
 
-    override fun signOut() = accountState.signOut()
+    override fun signOut() {
+        ctx.manager?.setPreference(PUSH_BOUND_PREF, "")
+        accountState.signOut()
+    }
+
+    override fun accountDeletionAvailable(): Boolean = accounts.authAvailable()
+
+    override suspend fun deleteAccount(): String? = withContext(storeIo) { accountState.deleteAccount() }
 
     // ---- submitting ----
 
@@ -469,7 +525,7 @@ internal class StoreBackend(
         draft: dev.ide.ui.backend.UiSubmissionDraft,
         packaged: dev.ide.ui.backend.UiPackagedProject,
     ): dev.ide.ui.backend.UiSubmitResult = withContext(storeIo) {
-        val result = submissionState.submit(draft, packaged)
+        val result = submissionState.submit(draft, packaged, requiredPluginsOf(packaged.rootPath))
         result.submission?.let { sub ->
             // Remember which listing this project belongs to, so the next publish of it offers an update
             // rather than a second listing. Here because this is the only place that holds both halves:
@@ -686,6 +742,27 @@ internal class StoreBackend(
     override suspend fun resolveReport(reportId: String, actioned: Boolean): String? =
         withContext(storeIo) { moderationState.resolveReport(reportId, actioned) }
 
+    override suspend fun moderatedItem(slug: String): dev.ide.ui.backend.UiModeratedItem? =
+        withContext(storeIo) { moderationState.item(slug) }
+
+    override suspend fun setEditorsChoice(slug: String, on: Boolean): String? =
+        withContext(storeIo) { moderationState.setEditorsChoice(slug, on) }
+
+    override suspend fun archiveItem(slug: String, archived: Boolean, reason: String?): String? =
+        withContext(storeIo) { moderationState.archive(slug, archived, reason) }
+
+    override suspend fun removeItem(slug: String, reason: String): String? =
+        withContext(storeIo) { moderationState.remove(slug, reason) }
+
+    override suspend fun rollbackItem(slug: String, versionCode: Int, reason: String): String? =
+        withContext(storeIo) { moderationState.rollback(slug, versionCode, reason) }
+
+    override suspend fun setPublisherBanned(handle: String, banned: Boolean): String? =
+        withContext(storeIo) { moderationState.setPublisherBanned(handle, banned) }
+
+    override suspend fun setPublisherVerified(handle: String, verified: Boolean): String? =
+        withContext(storeIo) { moderationState.setPublisherVerified(handle, verified) }
+
     override suspend fun submissionImageFile(storagePath: String): String? =
         media.submissionImage(storagePath)
 
@@ -710,8 +787,43 @@ internal class StoreBackend(
      * the trending chart ranks on, with the items that fail to install ranking highest.
      */
     override suspend fun install(id: String, args: Map<String, String>): UiStoreInstallResult {
+        // The feed's coordinates when this item was on it; otherwise the store's own row for the slug, so a
+        // project opened from a search or a profile installs as well as one opened from Explore.
         val payload = feedCache.payload(id)
+            ?: withContext(storeIo) { storeUpdates.current(id)?.let(StoreInstaller.Payload::of) }
             ?: return UiStoreInstallResult(false, "That project has nothing to download yet")
+        // The screens offer the plugin first; this is for any other way in (a link, an older screen). The
+        // download would only be a project this IDE cannot open.
+        missingPlugins(payload.requiredPlugins).firstOrNull()?.let { missing ->
+            return UiStoreInstallResult(false, "This project needs the '$missing' plugin. Get it under Plugins, then install.")
+        }
+        return installPayload(payload)
+    }
+
+    /** Which of [ids] this device does not have, built in or installed, turned on or off. */
+    private fun missingPlugins(ids: List<String>): List<String> {
+        if (ids.isEmpty()) return emptyList()
+        val present = ctx.manager?.env?.pluginCatalog?.all?.mapTo(HashSet()) { it.id } ?: return emptyList()
+        return ids.filterNot { it in present }
+    }
+
+    /**
+     * The installed plugins the project at [rootPath] needs, when it is the open project (the submit screen
+     * publishes the open project). Empty when it is not open: there is no model to read them from, and a
+     * listing that says nothing is no worse than one from before this was recorded.
+     */
+    private fun requiredPluginsOf(rootPath: String): List<String> = runCatching {
+        val services = ctx.servicesOrNull ?: return emptyList()
+        val env = ctx.manager?.env ?: return emptyList()
+        val open = services.workspaceRoot.toRealPath()
+        if (java.nio.file.Paths.get(rootPath).toRealPath() != open) return emptyList()
+        val installed = env.installedPlugins.mapTo(HashSet()) { it.manifest.id }
+        dev.ide.core.plugins.RequiredPlugins.of(services.store.workspace.projects, env.platform.extensions, installed)
+    }.getOrDefault(emptyList())
+
+    /** Unpack [payload] into a new project folder, and remember it (and its baseline) as this item's install. */
+    private suspend fun installPayload(payload: StoreInstaller.Payload): UiStoreInstallResult {
+        val id = payload.itemId
         val projectsRoot = ctx.manager?.projectsRoot?.toFile()
             ?: return UiStoreInstallResult(false, "There is no projects folder to install into")
 
@@ -733,15 +845,188 @@ internal class StoreBackend(
                     if (ok) null else "That download isn't a project CodePrimer can open"
                 },
                 onProgress = { p -> progressState.value = progressState.value + (p.itemId to p) },
+                // The archive is the base a later update merges the user's edits against.
+                keepArchiveAt = storeUpdates.archivePath(id),
             )
             // Remembered with the directory it landed in, so the next launch still knows this item is on
             // the device and where. That is what turns its button into an Open that has something to open.
             if (result.success) {
                 history.remember(id, result.rootPath)
                 recordInstall(id)
+                // What this install put on disk, so a later version can be recognised and, if the copy is left
+                // untouched, applied in place. A failure only costs that: the install itself stands.
+                result.rootPath?.let { root -> runCatching { storeUpdates.recordInstall(payload, root) } }
+                cachedUpdates = null
             }
             result
         }
+    }
+
+    // ---- updates to installed projects ----
+
+    private val baselines = StoreBaselines {
+        ctx.manager?.storageRoot?.let { java.io.File(it.toFile(), "store/baselines").absolutePath }
+    }
+
+    private val storeUpdates by lazy {
+        StoreUpdates(
+            source = source,
+            baselines = baselines,
+            updater = StoreUpdater(source),
+            appBuild = { source.appBuild ?: 0 },
+            toUi = { StoreFeedMapper.itemToUi(it, bundledBySlug()) },
+        )
+    }
+
+    /** The last answer to [availableUpdates] and when it was taken: Home asks every time it is shown. */
+    @Volatile private var cachedUpdates: Pair<Long, List<dev.ide.ui.backend.UiStoreUpdate>>? = null
+
+    /** Where [itemId] is installed on this device, or null. */
+    private fun installedRoot(itemId: String): String? =
+        progressState.value[itemId]?.takeIf { it.state == UiInstallState.INSTALLED }?.rootPath?.takeIf(::isProject)
+
+    override suspend fun versionHistory(itemId: String): List<dev.ide.ui.backend.UiVersionNote> = withContext(storeIo) {
+        when (val r = source.versionHistory(itemId)) {
+            is dev.ide.store.StoreResult.Ok -> r.value.map {
+                dev.ide.ui.backend.UiVersionNote(it.version, it.versionCode, it.changelog, it.publishedAt)
+            }
+            else -> emptyList()
+        }
+    }
+
+    override suspend fun updateFor(itemId: String): dev.ide.ui.backend.UiStoreUpdate? {
+        val root = installedRoot(itemId) ?: return null
+        return withContext(storeIo) { runCatching { storeUpdates.check(itemId, root) }.getOrNull() }
+    }
+
+    override suspend fun availableUpdates(): List<dev.ide.ui.backend.UiStoreUpdate> {
+        cachedUpdates?.let { (at, list) -> if (System.currentTimeMillis() - at < UPDATES_MEMO_MS) return list }
+        val installed = progressState.value.values
+            .filter { it.state == UiInstallState.INSTALLED && it.rootPath != null }
+            .map { it.itemId to it.rootPath!! }
+        if (installed.isEmpty()) return emptyList()
+        // The in-memory memo dies with the process, and on a phone that kills the IDE in the background each
+        // cold start re-asked the store about every installed project (one search each, hundreds a day from a
+        // single device). A check that found nothing is remembered on disk for [UPDATES_NONE_PERSIST_MS], for
+        // the same set of installed projects: an install or a delete changes the set and asks again.
+        val installedKey = installed.map { it.first }.sorted().joinToString(",")
+        val now = System.currentTimeMillis()
+        val lastNone = ctx.manager?.preference(UPDATES_NONE_PREF)
+        if (lastNone != null) {
+            val at = lastNone.substringBefore('|').toLongOrNull()
+            if (at != null && now - at in 0 until UPDATES_NONE_PERSIST_MS && lastNone.substringAfter('|') == installedKey) {
+                cachedUpdates = now to emptyList()
+                return emptyList()
+            }
+        }
+        val found = withContext(storeIo) {
+            kotlinx.coroutines.coroutineScope {
+                installed.map { (id, root) ->
+                    async { runCatching { storeUpdates.check(id, root) }.getOrNull() }
+                }.mapNotNull { it.await() }
+            }
+        }
+        cachedUpdates = System.currentTimeMillis() to found
+        // Only a clean "nothing newer" is remembered, so an update that exists keeps showing on every launch.
+        // A check that could not reach the store also comes back empty; it is remembered too, which at worst
+        // delays a real update by the persist window.
+        ctx.manager?.setPreference(UPDATES_NONE_PREF, if (found.isEmpty()) "$now|$installedKey" else "")
+        return found
+    }
+
+    override suspend fun mergeUpdate(itemId: String): dev.ide.ui.backend.UiStoreMergeResult {
+        val root = installedRoot(itemId)
+            ?: return dev.ide.ui.backend.UiStoreMergeResult(false, "That project isn't installed on this device")
+        releaseIfLoaded(root)
+        val result = withContext(storeIo) {
+            storeUpdates.merge(itemId, root) { p -> progressState.value = progressState.value + (p.itemId to p) }
+        }
+        progressState.value = progressState.value +
+            (itemId to UiInstallProgress(itemId, UiInstallState.INSTALLED, 1f, rootPath = root))
+        if (result.success) cachedUpdates = null
+        if (result.success && result.conflicts.isNotEmpty()) {
+            withContext(storeIo) { runCatching { openConflictsFirst(root, result.conflicts) } }
+        }
+        return result
+    }
+
+    /**
+     * Put the files a merge left conflicts in at the front of the project's saved tabs, caret on the first
+     * marker, so opening the project lands on what needs deciding instead of an empty editor. The user's own
+     * tabs stay, after them. Same `#v2` format the editor's session is saved in (see ProjectBackend).
+     */
+    private fun openConflictsFirst(root: String, conflicts: List<String>) {
+        val file = java.io.File(root, ".platform/open-tabs.txt")
+        val existing = if (file.isFile) file.readText().split('\n') else emptyList()
+        val oldTabs = if (existing.firstOrNull()?.trim() == "#v2") existing.drop(2).filter { it.isNotBlank() } else emptyList()
+        val fronts = conflicts.take(5).mapNotNull { rel ->
+            val f = java.io.File(root, rel)
+            if (!f.isFile) return@mapNotNull null
+            val caret = f.readText().indexOf("<<<<<<<").coerceAtLeast(0)
+            "${f.absolutePath}\t$caret\t0\ttext"
+        }
+        if (fronts.isEmpty()) return
+        val frontPaths = fronts.map { it.substringBefore('\t') }.toSet()
+        val kept = oldTabs.filter { it.substringBefore('\t') !in frontPaths }
+        file.parentFile?.mkdirs()
+        file.writeText(buildString {
+            append("#v2\n0\n")
+            (fronts + kept).forEach { append(it).append('\n') }
+        })
+    }
+
+    /**
+     * Let go of [root] if it is the project still loaded behind the picker, before an update writes into it.
+     *
+     * Leaving the editor does not unload a project: its engine stays, with its open buffers, and the IDE does
+     * not see writes made underneath it, so its next save or build would put the old text back. Refusing
+     * ("close it first") was what the first version did, and a user who had just closed it could not get
+     * past it. So, as a delete does: anything typed but not yet saved is written first (the update then
+     * counts it as the user's own edit, which the merge keeps), and the engine is closed. The store screen
+     * is not the editor, so nothing on screen is using it.
+     */
+    private suspend fun releaseIfLoaded(root: String) {
+        val loaded = ctx.servicesOrNull ?: return
+        val same = runCatching {
+            loaded.workspaceRoot.toFile().canonicalPath == java.io.File(root).canonicalPath
+        }.getOrDefault(false)
+        if (!same) return
+        withContext(storeIo) {
+            runCatching { loaded.flushOpenDocuments() }
+            ctx.closeEngine()
+        }
+    }
+
+    override suspend fun localChanges(itemId: String): dev.ide.ui.backend.UiLocalChanges? {
+        val root = installedRoot(itemId) ?: return null
+        return withContext(storeIo) {
+            // Typed but not yet saved counts as changed: written out first, or the answer would miss it.
+            ctx.servicesOrNull?.takeIf {
+                runCatching { it.workspaceRoot.toFile().canonicalPath == java.io.File(root).canonicalPath }.getOrDefault(false)
+            }?.let { runCatching { it.flushOpenDocuments() } }
+            storeUpdates.localChanges(itemId, root)
+        }
+    }
+
+    override suspend fun update(itemId: String, asCopy: Boolean): UiStoreInstallResult {
+        val root = installedRoot(itemId)
+            ?: return UiStoreInstallResult(false, "That project isn't installed on this device")
+        if (asCopy) {
+            val payload = withContext(storeIo) { storeUpdates.current(itemId)?.let(StoreInstaller.Payload::of) }
+                ?: return UiStoreInstallResult(false, "The store can't be reached right now")
+            // The new copy becomes the install this listing tracks; the old one stays a project of its own.
+            return installPayload(payload)
+        }
+        releaseIfLoaded(root)
+        val result = withContext(storeIo) {
+            storeUpdates.applyInPlace(itemId, root) { p -> progressState.value = progressState.value + (p.itemId to p) }
+        }
+        // Back to Installed at the same folder whatever happened, so the button is Open again rather than stuck
+        // on a progress state from the attempt.
+        progressState.value = progressState.value +
+            (itemId to UiInstallProgress(itemId, UiInstallState.INSTALLED, 1f, rootPath = root))
+        if (result.success) cachedUpdates = null
+        return result
     }
 
     override fun installProgress(): kotlinx.coroutines.flow.StateFlow<Map<String, UiInstallProgress>> =
@@ -835,6 +1120,15 @@ internal class StoreBackend(
     )
 
     private companion object {
+        /** How long Home's list of updates is reused. Each check is one search per installed project. */
+        const val UPDATES_MEMO_MS = 10L * 60 * 1000
+
+        /** How long a check that found no updates is trusted across process restarts. */
+        const val UPDATES_NONE_PERSIST_MS = 6L * 60 * 60 * 1000
+
+        /** `<epoch ms>|<sorted installed ids>` of the last check that found no updates. */
+        const val UPDATES_NONE_PREF = "store.updates.none"
+
         const val CATEGORY_COMMUNITY = "Community"
 
         /** The anonymous install id the analytics service already generates; reused for install dedupe. */
@@ -845,6 +1139,9 @@ internal class StoreBackend(
 
         /** Where the host parks the FCM token; the engine reads it to manage subscriptions. */
         const val PUSH_TOKEN_PREF = "store.push.token"
+
+        /** The `token|userId` pair last bound on the server, so a restored session does not bind it again. */
+        const val PUSH_BOUND_PREF = "store.push.bound"
 
         /** The broadcast topic name, matched by `store_push_claim`'s topic join. */
         const val LAUNCH_TOPIC = "store-launch"

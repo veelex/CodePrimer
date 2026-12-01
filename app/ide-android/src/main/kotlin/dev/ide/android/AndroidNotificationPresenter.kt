@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
-import android.content.pm.PackageManager
 import androidx.core.app.NotificationManagerCompat
 import dev.ide.core.NotificationPresenter
 import dev.ide.ui.backend.UiNotification
@@ -26,23 +25,39 @@ internal class AndroidNotificationPresenter(private val context: Context) : Noti
 
     override fun present(notification: UiNotification) {
         if (!notification.kind.deservesTray()) return
+        post(notification)
+    }
+
+    /**
+     * Raise the tray entry whatever the notification's kind, for a caller that has already decided it is worth
+     * one (a reminder to come back is the app's own message, and the tray is the only place it can be seen).
+     * True when the system took it.
+     */
+    fun post(notification: UiNotification, channel: TrayChannel = TrayChannel.UPDATES): Boolean {
         // Denied or switched off in system settings: the in-app list still has it, so there is nothing to
         // recover from and nothing to tell the user.
-        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
 
-        runCatching {
-            val manager = context.getSystemService(NotificationManager::class.java) ?: return
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+        return runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+            if (manager.getNotificationChannel(channel.id) == null) {
                 manager.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "Updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                        description = "Store reviews, project updates and finished work"
+                    NotificationChannel(channel.id, channel.title, NotificationManager.IMPORTANCE_DEFAULT).apply {
+                        description = channel.description
                     },
                 )
             }
-            val open = context.packageManager.getLaunchIntentForPackage(context.packageName)?.let {
-                PendingIntent.getActivity(context, 0, it, PendingIntent.FLAG_IMMUTABLE)
-            }
-            val built = Notification.Builder(context, CHANNEL_ID)
+            val tag = notification.key ?: notification.id
+            // Carries what the notification is about, so the tap opens it rather than just the app. One request
+            // code per tray entry, and UPDATE_CURRENT: PendingIntents that differ only in extras are the same
+            // PendingIntent to the system, so a shared code would hand every entry the first one's target.
+            val open = PendingIntent.getActivity(
+                context,
+                tag.hashCode(),
+                NotificationTargets.openIntent(context, notification.target),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val built = Notification.Builder(context, channel.id)
                 .setContentTitle(notification.title)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setAutoCancel(true)
@@ -53,13 +68,14 @@ internal class AndroidNotificationPresenter(private val context: Context) : Noti
                         // line; collapsing them to an ellipsis would hide the actionable part.
                         style = Notification.BigTextStyle().bigText(it)
                     }
-                    open?.let { setContentIntent(it) }
+                    setContentIntent(open)
                 }
                 .build()
             // Keyed notifications replace their tray entry too, for the same reason they replace in the
             // list: it is one fact, not a stream of them.
-            manager.notify(notification.key ?: notification.id, TRAY_ID, built)
-        }
+            manager.notify(tag, TRAY_ID, built)
+            true
+        }.getOrDefault(false)
     }
 
     private fun UiNotificationKind.deservesTray(): Boolean = when (this) {
@@ -71,8 +87,16 @@ internal class AndroidNotificationPresenter(private val context: Context) : Noti
         UiNotificationKind.STORE_UPDATE, UiNotificationKind.LEARN, UiNotificationKind.SYSTEM -> false
     }
 
-    private companion object {
-        const val CHANNEL_ID = "codeassist.updates"
+    /**
+     * The system channels the app posts to. Separate channels are what let someone silence one kind in the
+     * system settings without losing the others; a channel's id is permanent once created.
+     */
+    enum class TrayChannel(val id: String, val title: String, val description: String) {
+        UPDATES("codeassist.updates", "Updates", "Store reviews, project updates and finished work"),
+        DAILY_CHALLENGE("codeassist.daily", "Daily challenge", "Today's coding challenge, and a reminder before it closes"),
+    }
+
+    internal companion object {
 
         /** One id per tag; the tag is what distinguishes entries, so this is a constant. */
         const val TRAY_ID = 4201

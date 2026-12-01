@@ -27,6 +27,24 @@ class ColorSchemeStoreTest {
 
     private fun store(prefs: FakePreferences = FakePreferences()) = ColorSchemeStore(prefs::get, prefs::set)
 
+    @Test
+    fun aKeepsakeIsListedOnlyOnceUnlockedAndCannotBeOverwritten() {
+        val prefs = FakePreferences()
+        val store = store(prefs)
+        val id = BuiltInColorSchemes.FIRELIGHT.id
+        kotlin.test.assertTrue(store.all().none { it.id == id })
+        store.unlockKeepsake(id)
+        store.unlockKeepsake(id)
+        store.unlockKeepsake("no-such-keepsake")
+        kotlin.test.assertEquals(listOf(id), store.unlockedKeepsakes().map { it.id })
+        kotlin.test.assertEquals(1, store.all().count { it.id == id })
+        store.setActiveId(id)
+        kotlin.test.assertEquals(id, store.activeId())
+        // A keepsake is a preset: saving over it is refused.
+        store.save(BuiltInColorSchemes.FIRELIGHT.copy(name = "Mine"))
+        kotlin.test.assertEquals("Firelight", store.byId(id)?.name)
+    }
+
     private val sample = EditorColorScheme(
         id = "midnight",
         name = "Midnight",
@@ -38,6 +56,34 @@ class ColorSchemeStoreTest {
         ),
         light = mapOf(ColorKeys.KEYWORD to AttributeStyle.fg(Color(0xFFA626A4))),
     )
+
+    @Test
+    fun aPluginsSchemeIsListedReadOnlyAndGoesAwayWithThePlugin() {
+        val prefs = FakePreferences()
+        val s = store(prefs)
+        val id = ContributedColorSchemes.idFor("com.example.themes", "midnight")
+        val handle = ContributedColorSchemes.register(sample.copy(id = id, basedOn = null))
+        try {
+            val listed = s.all()
+            assertTrue(listed.any { it.id == id }, "listed beside the presets")
+            assertTrue(listed.indexOfFirst { it.id == id } < BuiltInColorSchemes.all.size + 1, "after the presets, before the user's")
+            assertTrue(s.byId(id)!!.builtIn, "read-only, so the screen edits a copy")
+
+            s.setActiveId(id)
+            assertEquals(id, s.activeId())
+            s.save(sample.copy(id = id, name = "Hijacked"))
+            s.delete(id)
+            assertEquals("Midnight", s.byId(id)?.name, "neither saved over nor deleted")
+
+            val copy = s.duplicate(s.byId(id)!!, "My midnight")
+            assertEquals(id, copy.basedOn, "a copy records the plugin's scheme so Reset has a target")
+        } finally {
+            handle.dispose()
+        }
+        assertNull(s.byId(id))
+        assertEquals(BuiltInColorSchemes.DEFAULT_ID, s.activeId(), "a scheme that went with its plugin falls back to the default")
+        assertTrue(s.userSchemes().any { it.name == "My midnight" }, "the user's copy is theirs and stays")
+    }
 
     @Test
     fun aSchemeSurvivesARoundTripThroughItsFileFormat() {

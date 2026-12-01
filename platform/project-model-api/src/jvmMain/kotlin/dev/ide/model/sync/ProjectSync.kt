@@ -111,7 +111,21 @@ interface ProjectImporter {
     /** Does [root] look like one of my projects? Null == not mine. Must not throw and must not write. */
     fun detect(root: Path): Detection?
 
-    /** Who owns the model once imported. [ModelOwnership.EXTERNAL] for a real foreign build system. */
+    /**
+     * Who owns the model once imported. Defaults to [ModelOwnership.EXTERNAL]; choose deliberately.
+     *
+     * [ModelOwnership.EXTERNAL] makes the build files the source of truth for as long as [detect] claims the
+     * folder: every sync rebuilds the model from them and removes modules they don't declare, edits made in the
+     * IDE (dependencies added through the Dependencies screen, `module.toml` changes) are lost on the next sync
+     * unless a [BuildFileWriter] writes them back, and the editor shows a "<[displayName]> compatibility mode"
+     * notice with a Re-sync action whenever a [syncFiles] match changes.
+     *
+     * [ModelOwnership.IDE] makes the import a seed: the first sync creates `module.toml` from the build files,
+     * and from then on `module.toml` is the source of truth, edited like any native project, with no notice
+     * (the build files are only read again if [syncBeforeBuild] asks for it).
+     * Pick it when the plugin keeps its own settings in `module.toml` (a facet), or when the build files are
+     * only where a project came from.
+     */
     val ownership: ModelOwnership get() = ModelOwnership.EXTERNAL
 
     /**
@@ -125,6 +139,17 @@ interface ProjectImporter {
     /** Read the build files at [SyncRequest.root] into a snapshot. Pure with respect to the model: it may
      *  read the file system and the network, but must not mutate the project model. */
     suspend fun resolve(request: SyncRequest): SyncOutcome
+
+    /**
+     * Sync without asking before a build starts, when a [syncFiles] match changed since the last sync.
+     *
+     * For an importer whose model follows files a tool rewrites rather than files the user edits: a pub
+     * package's Flutter plugins become modules of their own, and `pub get` changes which ones there are. Its
+     * user did not edit a build file and should not have to tap Sync for the next build to see the change.
+     * The host syncs, re-resolves dependencies and then builds. Off by default: a build that silently
+     * re-reads hand-edited build files would discard edits made in the IDE since.
+     */
+    val syncBeforeBuild: Boolean get() = false
 }
 
 /** Plugins contribute project importers here; the host selects one per project root by [ProjectImporter.detect]. */

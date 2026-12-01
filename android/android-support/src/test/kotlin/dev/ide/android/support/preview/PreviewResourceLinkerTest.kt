@@ -208,22 +208,12 @@ class PreviewResourceLinkerTest {
             assertEquals(baseCopy, Files.readString(mergedCopy), "saving the edited layout rebuilt the base")
             assertTrue(rJarBytes.contentEquals(Files.readAllBytes(rJar)), "an id-preserving save regenerated the R.jar")
 
-            // An `@+id` that exists only in the unsaved buffer reaches the R.jar.
+            // An `@+id` that exists only in the unsaved buffer borrows a spare id of the table (no project code can
+            // name it before it is saved and compiled), so the R.jar stays as it is and the result names the spare.
             val withId = saved.replace("<TextView ", "<TextView android:id=\"@+id/fresh\" ")
-            link(layout, withId)
-            val idFields = listOf("com/example/app/R\$id.class").map { entry ->
-                ZipFile(rJar.toFile()).use { z ->
-                    val fields = ArrayList<String>()
-                    org.objectweb.asm.ClassReader(z.getInputStream(z.getEntry(entry)).readBytes()).accept(
-                        object : org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
-                            override fun visitField(a: Int, n: String, d: String?, s: String?, v: Any?) =
-                                null.also { fields += n }
-                        }, 0,
-                    )
-                    fields
-                }
-            }
-            idFields.forEach { assertTrue("fresh" in it, "buffer-only id missing from the R.jar: $it") }
+            val fresh = link(layout, withId)
+            assertEquals(listOf("fresh"), fresh.idAliases.values.toList())
+            assertTrue(rJarBytes.contentEquals(Files.readAllBytes(rJar)), "a buffer-only id regenerated the R.jar")
 
             // Previewing another layout makes the saved file count again: the base picks up its saved content.
             link(second, LAYOUT.trimIndent())
@@ -276,11 +266,37 @@ class PreviewResourceLinkerTest {
             assertEquals(dump(reference.resourcesAp!!), dump(quick.resourcesAp!!))
             assertTrue("Edited" in dump(quick.resourcesAp!!))
 
-            // A new id needs the table to change: that edit links in full again.
-            link(linker, edited.replace("<LinearLayout ", "<LinearLayout android:id=\"@+id/brand_new\" "))
-            assertFalse(Files.readString(fullRecord) == fullKey, "a new id must relink the table")
-            assertTrue("brand_new" in Files.readString(rJava))
+            // A new id borrows one of the table's spare ids: still a quick relink, the ids unchanged, and the
+            // result says which spare stands for it.
+            val withNewId = link(linker, edited.replace("<LinearLayout ", "<LinearLayout android:id=\"@+id/brand_new\" "))
+            assertEquals(fullKey, Files.readString(fullRecord), "a new id relinked the whole table")
+            assertEquals(rBefore, Files.readString(rJava), "the ids changed")
+            val (spare, name) = withNewId.idAliases.entries.single().toPair()
+            assertEquals("brand_new", name)
+            assertTrue(spare.startsWith(PreviewResourceLinker.SPARE_PREFIX))
+            // Linking the same text again reads the aliases back rather than losing them.
+            assertEquals(withNewId.idAliases, link(linker, edited.replace("<LinearLayout ", "<LinearLayout android:id=\"@+id/brand_new\" ")).idAliases)
         }
+    }
+
+    @Test
+    fun newIdsBorrowSpareIdsInEveryReference() {
+        val spares = (0 until PreviewResourceLinker.SPARE_IDS).map { "${PreviewResourceLinker.SPARE_PREFIX}$it" }
+        val declared = spares.toSet() + "title"
+        val text = """<A android:id="@+id/title"/><B android:id="@+id/go" app:layout_constraintTop_toBottomOf="@id/go" x="@android:id/text1"/>"""
+        val (out, aliases) = PreviewResourceLinker.withSpareIds(text, declared)!!
+        val spare = aliases.entries.single { it.value == "go" }.key
+        assertEquals(
+            """<A android:id="@id/title"/><B android:id="@id/$spare" app:layout_constraintTop_toBottomOf="@id/$spare" x="@android:id/text1"/>""",
+            out,
+        )
+    }
+
+    @Test
+    fun moreNewIdsThanSparesLinkInFull() {
+        val declared = setOf("${PreviewResourceLinker.SPARE_PREFIX}0")
+        assertNull(PreviewResourceLinker.withSpareIds("""<A android:id="@+id/a"/><B android:id="@+id/b"/>""", declared))
+        assertNotNull(PreviewResourceLinker.withSpareIds("""<A android:id="@+id/a"/>""", declared))
     }
 
     @Test
@@ -343,6 +359,78 @@ class PreviewResourceLinkerTest {
             // A half-typed buffer that isn't well-formed XML: the error names the edited layout.
             val unclosed = link(LAYOUT.trimIndent().substringBefore("</LinearLayout>")).resourceErrors
             assertTrue(unclosed.isNotEmpty() && unclosed.all { it.file == layout }, "unexpected errors: $unclosed")
+        }
+    }
+
+    @Test
+    fun libraryResourcesCompileOnceAndLinkAsTheMergedTreeDid() {
+        val sdk = assumeAndroidSdk()
+
+        testEnv("preview-relink-libraries") { env ->
+            val dir = env.dir
+            val store = buildAppWorkspace(dir, env.platform)
+            val module: Module = store.workspace.projects.single().modules.single { it.name == "app" }
+            // Two libraries as an unpacked AAR is: a folder named for the artifact, its resources under `res`.
+            // The second overrides the first, and the project overrides both.
+            dir.writeSource("aars/widgets-1.0/res/values/values.xml", """
+                <?xml version="1.0" encoding="utf-8"?>
+                <resources>
+                    <string name="app_name">From widgets</string>
+                    <string name="widgets_only">Widgets</string>
+                    <color name="shared">#111111</color>
+                    <style name="WidgetThing"><item name="android:textColor">@color/shared</item></style>
+                </resources>
+            """.trimIndent())
+            dir.writeSource("aars/widgets-1.0/res/layout/widget_row.xml", LAYOUT.trimIndent())
+            dir.writeSource("aars/theme-2.0/res/values/values.xml", """
+                <?xml version="1.0" encoding="utf-8"?>
+                <resources>
+                    <color name="shared">#222222</color>
+                    <string name="theme_only">Theme</string>
+                </resources>
+            """.trimIndent())
+            // An image in each tier: the preview stores PNGs as they are, and they must still link.
+            val dot = java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+            for (png in listOf("aars/widgets-1.0/res/drawable/widget_dot.png", "app/src/main/res/drawable/app_dot.png")) {
+                Files.createDirectories(dir.resolve(png).parent)
+                Files.write(dir.resolve(png), dot)
+            }
+            val libraries = listOf(dir.resolve("aars/widgets-1.0/res"), dir.resolve("aars/theme-2.0/res"))
+            val resDirs = libraries + AndroidResources.resourceDirs(module, store.workspace)
+            val layout = dir.resolve("app/src/main/res/layout/activity_main.xml")
+            fun table(ap: Path) = ProcessBuilder(sdk.aapt2.toString(), "dump", "resources", ap.toString())
+                .redirectErrorStream(true).start().inputStream.readBytes().decodeToString()
+
+            val cache = dir.resolve(".caches/preview-res")
+            val linker = PreviewResourceLinker(Aapt2Subprocess(sdk.aapt2), sdk.androidJar, cache)
+            fun link(l: PreviewResourceLinker = linker, tiers: Boolean = true) =
+                l.link(module, "debug", resDirs, layout, LAYOUT.trimIndent(), "com.example.app", 24, 34, libraryResDirs = if (tiers) libraries else emptyList())
+                    .also { assertNull(it.error, "relink failed: ${it.error}") }
+
+            val first = table(link().resourcesAp!!)
+            assertTrue("CodeAssist Demo" in first && "From widgets" !in first, "the project does not override the library:\n$first")
+            assertTrue("#ff222222" in first && "#ff111111" !in first, "the later library does not override the earlier:\n$first")
+            for (name in listOf("string/widgets_only", "string/theme_only", "layout/widget_row", "style/WidgetThing", "drawable/widget_dot", "drawable/app_dot")) {
+                assertTrue(name in first, "$name is missing:\n$first")
+            }
+
+            // The same table as one merged tree gives: names, ids and values.
+            val merged = PreviewResourceLinker(Aapt2Subprocess(sdk.aapt2), sdk.androidJar, dir.resolve(".caches/merged"))
+            assertEquals(table(link(merged, tiers = false).resourcesAp!!), first)
+
+            // A saved string recompiles the project's resources and leaves the libraries' as they are.
+            val tier = Files.list(cache.resolve("libraries")).use { s -> s.toList() }.single()
+            val archive = Files.list(tier.resolve("compiled")).use { s -> s.toList() }.single()
+            val compiledAt = Files.getLastModifiedTime(archive)
+            dir.writeSource("app/src/main/res/values/strings.xml", STRINGS.replace("CodeAssist Demo", "Renamed"))
+            assertTrue("Renamed" in table(link().resourcesAp!!))
+            assertEquals(listOf(tier), Files.list(cache.resolve("libraries")).use { s -> s.toList() })
+            assertEquals(compiledAt, Files.getLastModifiedTime(archive), "the libraries were compiled again")
+
+            // Another linker over the same cache (another project, another launch) finds them there.
+            val later = PreviewResourceLinker(Aapt2Subprocess(sdk.aapt2), sdk.androidJar, cache)
+            assertTrue("Renamed" in table(link(later).resourcesAp!!))
+            assertEquals(compiledAt, Files.getLastModifiedTime(archive), "a second linker compiled the libraries again")
         }
     }
 

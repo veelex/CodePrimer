@@ -1,8 +1,16 @@
 package dev.ide.android
 
 import android.graphics.Bitmap
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.aspectRatio
+import android.view.TextureView
+import android.graphics.SurfaceTexture
+import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.MotionEvent as AndroidMotionEvent
 import androidx.compose.foundation.Image
@@ -28,6 +36,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -54,6 +63,9 @@ import dev.ide.interp.SandboxFinding
 import androidx.compose.ui.unit.sp
 import dev.ide.ui.components.CircularProgressIndicator
 import dev.ide.android.preview.ComposePreviewRemoteClient
+import dev.ide.android.preview.PreviewOpenTimeline
+import dev.ide.android.preview.PreviewFrameCache
+import dev.ide.android.preview.LastFrameOrSpinner
 import dev.ide.core.IdeServicesBackend
 import dev.ide.core.LoweredComposePreview
 import dev.ide.core.preview.PreviewOutcome
@@ -63,6 +75,8 @@ import dev.ide.interp.compose.ComposePreviewRenderer
 import dev.ide.interp.compose.PreviewParameterBinding
 import dev.ide.interp.compose.VmLibraryExecutor
 import dev.ide.ui.ComposePreviewHost
+import dev.ide.ui.EndlessAnimationWatch
+import dev.ide.ui.LocalPreviewAnimation
 import dev.ide.ui.LocalPreviewBufferStale
 import dev.ide.ui.whileBufferCurrent
 import dev.ide.ui.backend.UiComposePreview
@@ -88,6 +102,20 @@ private const val MAX_PREVIEW_PX = 2400
 /** Fall back to the in-process renderer if the `:preview` session streams no frame within this long of opening. */
 private const val REMOTE_FIRST_FRAME_TIMEOUT_MS = 6_000L
 
+/** After [REMOTE_FIRST_FRAME_TIMEOUT_MS], how often the watchdog asks `:preview` whether it is still working. */
+private const val REMOTE_WATCH_POLL_MS = 1_000L
+
+/** At the cap, `:preview`'s main thread on one task this long is reported as `stuck` rather than `timeout`. */
+private const val REMOTE_STUCK_MS = 10_000L
+
+/** The longest a working `:preview` gets to produce a first frame before the in-process renderer takes over. */
+private const val REMOTE_FIRST_FRAME_CAP_MS = 30_000L
+
+/** How often a running remote preview is checked for an endless animation (see [EndlessAnimationWatch]). */
+private const val ENDLESS_ANIMATION_CHECK_MS = 1_000L
+/** How long a preview's frame must stay unchanged before it is saved as its last frame (see PreviewFrameCache). */
+private const val FRAME_SAVE_SETTLE_MS = 800L
+
 private val inProcessLog = Log.logger("AndroidComposePreviewHost")
 private val remoteLog = Log.logger("ComposePreviewRemote")
 
@@ -101,6 +129,16 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
 
     private val log = Log.logger("AndroidComposePreviewHost")
 
+    // The last answers to the remote render's setup reads, per file. The pane remounts the host on every variant
+    // switch and every index settle, and each read is a trip through the engine queue (130-230 ms before a switch
+    // could even reach for a session). A mount starts from these and refreshes them; a changed answer (a dependency
+    // added) still re-keys the session.
+    private val isolatedMemo = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+    private val jarsMemo = java.util.concurrent.ConcurrentHashMap<String, Array<String>>()
+    private val resRootsMemo = java.util.concurrent.ConcurrentHashMap<String, Pair<Array<String>, String>?>()
+    private val resRootsKnown = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val sandboxIdsMemo = java.util.concurrent.atomic.AtomicReference<List<String>?>(null)
+
     @Composable
     override fun Preview(path: String, preview: UiComposePreview, text: String, dark: Boolean, onProblems: (List<PreviewIssue>) -> Unit, onBusy: (Boolean) -> Unit, modifier: Modifier) {
         val report by rememberUpdatedState(onProblems)
@@ -112,6 +150,14 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
         val lastGood = remember(path, preview.variantId) { arrayOfNulls<LoweredComposePreview>(1) }
         // Stand down while the pane's buffer is already outdated (see LocalPreviewBufferStale).
         val stale = LocalPreviewBufferStale.current
+        // Where the time to this mount's first frame goes (logcat + analytics). The pane remounts this host per
+        // variant and per index settle, so each timeline covers one open or switch.
+        val timingContext = LocalContext.current
+        val timeline = remember(path, preview.variantId) {
+            PreviewOpenTimeline(path, preview.variantId, ComposePreviewRemoteClient.get(timingContext).isConnected()) { e, ms, d ->
+                backend.recordPerf(e, ms, d, null)
+            }
+        }
         val state by produceState<PreviewState>(PreviewState.Loading, path, preview.functionName, preview.arity, text) {
             // First-run resilience: while the workspace index is still building, library composables (`Text`,
             // `Column`, `remember`) resolve to 0 candidates and the lower fails. Rather than latch that transient
@@ -124,10 +170,14 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
             whileBufferCurrent(stale) {
                 var attempts = 0
                 while (true) {
-                    val lowered = previewAttempt { backend.lowerComposePreview(path, preview.functionName, preview.arity, text) }
+                    // Nothing on screen yet (just opened, or switched here): queue with the editor's passes, not behind them.
+                    val lowered = previewAttempt {
+                        backend.lowerComposePreview(path, preview.functionName, preview.arity, text, urgent = lastGood[0] == null)
+                    }
                     if (lowered != null) {
                         ensurePreviewPassCurrent()
                         lastGood[0] = lowered
+                        timeline.mark("lowered")
                         value = PreviewState.Ready(lowered)
                         break
                     }
@@ -144,6 +194,9 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
                                 ?: emptyList()
                         }
                         ensurePreviewPassCurrent()
+                        if (outcome is PreviewOutcome.Unavailable) {
+                            timeline.finish("notInterpretable", dev.ide.core.services.PreviewRefusalCategory.of(outcome.reasons))
+                        }
                         value = when (outcome) {
                             is PreviewOutcome.Render -> PreviewState.Ready(outcome.lowered)
                             is PreviewOutcome.Unavailable -> PreviewState.NotInterpretable(outcome.reasons)
@@ -151,6 +204,7 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
                         break
                     }
                     value = PreviewState.Loading
+                    timeline.mark("waitingForIndex")
                     delay(PREVIEW_READY_POLL_MS)
                 }
             }
@@ -168,11 +222,15 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
         val defaultSandbox = remember(path) { PreviewSandboxPolicy(SandboxCategory.entries.toSet()) }
         // The restricted category IDS, kept alongside the policy: the in-process renderer takes the policy
         // object, but `:preview` can only be handed the ids over AIDL and builds its own policy from them.
-        var sandboxIds by remember(path) { mutableStateOf(SandboxCategory.entries.map { it.id }) }
+        // In the categories' own order, and starting from the last answer: the ids are part of the key a parked
+        // `:preview` session is reused by, so a set read in hash order (or late) kept a switch from reusing one.
+        var sandboxIds by remember(path) { mutableStateOf(sandboxIdsMemo.get() ?: SandboxCategory.entries.map { it.id }) }
         val sandbox by produceState(defaultSandbox, path) {
             val ids = runCatching { backend.composePreviewSandbox() }.getOrNull() ?: return@produceState
             val cats = ids.mapNotNullTo(HashSet()) { SandboxCategory.fromId(it) }
-            sandboxIds = cats.map { it.id }
+            val ordered = SandboxCategory.entries.filter { it in cats }.map { it.id }
+            sandboxIdsMemo.set(ordered)
+            if (ordered != sandboxIds) sandboxIds = ordered
             if (cats != SandboxCategory.entries.toSet()) value = PreviewSandboxPolicy(cats)
         }
         var renderError by remember(path, preview.variantId, text) { mutableStateOf<Throwable?>(null) }
@@ -247,69 +305,104 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
                 runCatching { withContext(Dispatchers.IO) { remoteClient.warmUp() } }
             }
         }
-        val remoteJars by produceState(emptyArray<String>(), path) {
-            value = runCatching { backend.composePreviewLibs(path)?.jars?.map { it.toString() }?.toTypedArray() }.getOrNull() ?: emptyArray()
+        // Null until known: a session opened with no jars and then reopened with the real ones paid for two.
+        val remoteJars by produceState<Array<String>?>(jarsMemo[path], path) {
+            val jars = runCatching { backend.composePreviewLibs(path)?.jars?.map { it.toString() }?.toTypedArray() }.getOrNull() ?: emptyArray()
+            jarsMemo[path] = jars
+            if (!jars.contentEquals(value)) value = jars
         }
         // The module's res dirs + R namespace, so :preview rebuilds the resource repository itself (it can't
         // receive the in-memory one) → `stringResource(R.string.x)`/`colorResource`/… resolve remotely too. The
         // `.second` flag makes the remote render WAIT for this (else it opens with no resources and R.* fails).
-        val remoteResLoad by produceState(null as Pair<Array<String>, String>? to false, path) {
+        val remoteResLoad by produceState(resRootsMemo[path] to (path in resRootsKnown), path) {
             val roots = runCatching { backend.composePreviewResourceRoots(path) }.getOrNull()
-            value = roots?.let { it.resDirs.map { d -> d.toString() }.toTypedArray() to it.namespace } to true
+            val loaded = roots?.let { it.resDirs.map { d -> d.toString() }.toTypedArray() to it.namespace }
+            if (loaded == null) resRootsMemo.remove(path) else resRootsMemo[path] = loaded
+            resRootsKnown += path
+            val old = value.first
+            val same = value.second && (old == null && loaded == null ||
+                old != null && loaded != null && old.first.contentEquals(loaded.first) && old.second == loaded.second)
+            if (!same) value = loaded to true
         }
         val remoteRes = remoteResLoad.first
         val remoteResReady = remoteResLoad.second
-        val remoteEligible by produceState(false, path, preview.variantId) {
-            value = runCatching { backend.composePreviewIsolated() }.getOrDefault(false) &&
-                !preview.hasParameter && preview.config.locale == null
+        LaunchedEffect(remoteResReady) { if (remoteResReady) timeline.mark("resRoots") }
+        // Null until the isolation setting is read: rendering in-process meanwhile would start the whole in-process
+        // pipeline (every jar opened, every resource parsed) only to throw it away when the remote one takes over.
+        val eligibleOtherwise = !preview.hasParameter && preview.config.locale == null
+        val remoteEligible by produceState(isolatedMemo.get()?.let { it && eligibleOtherwise }, path, preview.variantId) {
+            val isolated = runCatching { backend.composePreviewIsolated() }.getOrDefault(false)
+            isolatedMemo.set(isolated)
+            value = isolated && eligibleOtherwise
         }
-        var useRemote by remember(path, preview.variantId, remoteEligible) { mutableStateOf(remoteEligible) }
+        var useRemote by remember(path, preview.variantId, remoteEligible) { mutableStateOf(remoteEligible == true) }
         CompositionLocalProvider(LocalConfiguration provides cfg) {
-            Box(modifier, contentAlignment = Alignment.Center) {
-                when (val s = state) {
-                    is PreviewState.Loading -> CircularProgressIndicator(Modifier.size(28.dp))
-                    is PreviewState.Ready -> if (useRemote) {
+            BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+                // The remote session opens as soon as its classpath and resource roots are known, WHILE the preview is
+                // still lowering: starting `:preview`'s executor, resources and surface took ~0.8 s that used to
+                // follow the lowering. The program reaches the session when it is ready (update).
+            // A wrap-to-content preview (no device / widthDp / heightDp / showSystemUi) is rendered
+            // at the device viewport as a MAX bound; the `:preview` measures the composable's
+            // intrinsic size within it and reports it back so the frame is cropped + the card sized
+            // to the content. A fixed-size preview fills the surface (no crop): render at the ACTUAL
+            // device size (via PreviewDevices) so the streamed frame matches the card's aspect — a
+            // fixed default (411×731) letterboxed a taller phone, leaving white bands. For
+            // showSystemUi the render targets the BODY between the mock status + nav bars so the
+            // content fills the chrome's slot (Studio parity: a sizeless one frames DEFAULT_PHONE).
+            val pcfg = preview.config
+            val surfaceDp = PreviewDevices.renderSurfaceDp(pcfg.device, pcfg.widthDp, pcfg.heightDp, pcfg.showSystemUi)
+            val wrapContent = surfaceDp == null
+            val cfgWDp = surfaceDp?.first ?: PreviewDevices.DEFAULT_VIEWPORT_WIDTH_DP
+            val cfgHDp = surfaceDp?.second ?: PreviewDevices.DEFAULT_VIEWPORT_HEIGHT_DP
+            // The pane's Rotate turns the card landscape, but the config sizes above are the device's portrait ones:
+            // the remote surface kept rendering portrait into a landscape card (a cropped middle strip). When the
+            // slot this preview is given is turned the other way, render at the slot's own size (the pane's density
+            // is the device's, so its dp ARE device dp, mock system bars already taken out) — what in-process fills.
+            val slotW = maxWidth.value
+            val slotH = maxHeight.value
+            val rotated = surfaceDp != null && constraints.hasBoundedWidth && constraints.hasBoundedHeight &&
+                slotW >= 1f && slotH >= 1f && (slotW > slotH) != (cfgWDp > cfgHDp)
+            val wDp = if (rotated) slotW.toInt() else cfgWDp
+            val hDp = if (rotated) slotH.toInt() else cfgHDp
+            // Clamp UNIFORMLY (both axes by the same factor) so the surface keeps the card's aspect
+            // even when a high-density / tall device would exceed MAX_PREVIEW_PX — a per-axis clamp
+            // skewed the aspect, which re-introduced letterboxing AND offset the forwarded touch
+            // coordinates (the FillWidth frame no longer lined up with the display rect).
+            val rawW = wDp * density
+            val rawH = hDp * density
+            val clamp = minOf(1f, MAX_PREVIEW_PX / rawW, MAX_PREVIEW_PX / rawH)
+            val widthPx = (rawW * clamp).toInt().coerceAtLeast(1)
+            val heightPx = (rawH * clamp).toInt().coerceAtLeast(1)
+            // This preview's last frame, shown in place of a spinner until the live one arrives (see PreviewFrameCache).
+            val frameKey = PreviewFrameCache.key(path, preview.variantId, night, widthPx, heightPx)
+                val remoteNow = remoteEligible == true && useRemote && state !is PreviewState.NotInterpretable
+                if (remoteNow) {
                         // Remote render: wait only for the remote res roots (`:preview` rebuilds its own resources)
                         // — NOT the in-process resource parse, which the isolated path doesn't use.
-                        if (!remoteResReady) CircularProgressIndicator(Modifier.size(28.dp)) else {
-                            // A wrap-to-content preview (no device / widthDp / heightDp / showSystemUi) is rendered
-                            // at the device viewport as a MAX bound; the `:preview` measures the composable's
-                            // intrinsic size within it and reports it back so the frame is cropped + the card sized
-                            // to the content. A fixed-size preview fills the surface (no crop): render at the ACTUAL
-                            // device size (via PreviewDevices) so the streamed frame matches the card's aspect — a
-                            // fixed default (411×731) letterboxed a taller phone, leaving white bands. For
-                            // showSystemUi the render targets the BODY between the mock status + nav bars so the
-                            // content fills the chrome's slot (Studio parity: a sizeless one frames DEFAULT_PHONE).
-                            val cfg = preview.config
-                            val surfaceDp = PreviewDevices.renderSurfaceDp(cfg.device, cfg.widthDp, cfg.heightDp, cfg.showSystemUi)
-                            val wrapContent = surfaceDp == null
-                            val wDp = surfaceDp?.first ?: PreviewDevices.DEFAULT_VIEWPORT_WIDTH_DP
-                            val hDp = surfaceDp?.second ?: PreviewDevices.DEFAULT_VIEWPORT_HEIGHT_DP
-                            // Clamp UNIFORMLY (both axes by the same factor) so the surface keeps the card's aspect
-                            // even when a high-density / tall device would exceed MAX_PREVIEW_PX — a per-axis clamp
-                            // skewed the aspect, which re-introduced letterboxing AND offset the forwarded touch
-                            // coordinates (the FillWidth frame no longer lined up with the display rect).
-                            val rawW = wDp * density
-                            val rawH = hDp * density
-                            val clamp = minOf(1f, MAX_PREVIEW_PX / rawW, MAX_PREVIEW_PX / rawH)
-                            val widthPx = (rawW * clamp).toInt().coerceAtLeast(1)
-                            val heightPx = (rawH * clamp).toInt().coerceAtLeast(1)
+                        val jars = remoteJars
+                        if (!remoteResReady || jars == null) LastFrameOrSpinner(frameKey, Modifier.fillMaxWidth()) { timeline.mark("lastFrame") } else {
                             RemoteComposePreview(
-                                client = remoteClient, lowered = s.lowered, jars = remoteJars,
+                                client = remoteClient, lowered = (state as? PreviewState.Ready)?.lowered, jars = jars,
                                 resRoots = remoteRes?.first ?: emptyArray(), namespace = remoteRes?.second ?: "",
                                 widthPx = widthPx, heightPx = heightPx, density = density, night = night,
-                                wrapContent = wrapContent,
-                                onUnavailable = { useRemote = false },
+                                wrapContent = wrapContent, frameKey = frameKey,
+                                onUnavailable = { cause -> timeline.mark("fallback"); timeline.fallbackCause = cause; useRemote = false },
+                                timeline = timeline,
                                 onPartialError = { remotePartial = it },
                                 sandbox = sandboxIds,
                                 onSandboxFindings = { if (it != sandboxFindings) sandboxFindings = it },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                } else when (val s = state) {
+                    is PreviewState.Loading -> LastFrameOrSpinner(frameKey, Modifier.fillMaxWidth()) { timeline.mark("lastFrame") }
+                    is PreviewState.Ready -> if (remoteEligible == null) {
+                        LastFrameOrSpinner(frameKey, Modifier.fillMaxWidth()) { timeline.mark("lastFrame") }
                     } else {
                         // In-process render (isolation off, or a remote failure fell back here): this composable
                         // builds the VM executor + resource resolver on demand, so that heavy work never runs on
                         // the isolated path. Its render outcomes flow up to the hoisted state → the shared chip.
+                        LaunchedEffect(Unit) { withFrameNanos { }; withFrameNanos { }; timeline.finish("inprocess") }
                         InProcessComposePreview(
                             backend = backend, path = path, lowered = s.lowered, night = night, density = density,
                             sandbox = sandbox, partialKey = partialKey,
@@ -344,6 +437,7 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
                 hooks = PreviewSandboxPolicy(SandboxCategory.entries.toSet(), stubOnDeny = false),
             )
         }
+        val timing = remember(code) { LessonPreviewTiming() }
         val state by produceState<PreviewState>(PreviewState.Loading, code) {
             // Same first-run resilience as [Preview]: the hidden Compose scratch's androidx.compose.* download +
             // attach may still be in flight, so `Text`/`Column`/`remember` don't resolve yet. Stay in Loading
@@ -352,11 +446,15 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
             var attempts = 0
             while (true) {
                 val lowered = previewAttempt { backend.lowerLessonComposePreview(code) }
-                if (lowered != null) { ensurePreviewPassCurrent(); value = PreviewState.Ready(lowered); break }
+                if (lowered != null) {
+                    timing.lowered(attempts + 1)
+                    ensurePreviewPassCurrent(); value = PreviewState.Ready(lowered); break
+                }
                 val ready = previewAttempt { backend.lessonComposePreviewReady() } ?: true
                 if (ready || attempts++ >= PREVIEW_READY_MAX_ATTEMPTS) {
                     val why = (previewAttempt { backend.lessonComposePreviewDiagnostics(code) } ?: emptyList())
                         .ifEmpty { listOf("no reason reported (analysis returned nothing)") }
+                    timing.gaveUp(attempts)
                     ensurePreviewPassCurrent()
                     value = PreviewState.NotInterpretable(why)
                     break
@@ -409,6 +507,8 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
                             }
                         }
                         PreviewVariants(renderer, s.lowered, onErr, onPartial)
+                        // Runs after the frame that composed the card, so the gap since lowering is its render.
+                        LaunchedEffect(s) { withFrameNanos { }; timing.onScreen() }
                     }
                     is PreviewState.NotInterpretable -> Text(
                         "Preview not interpretable", color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -424,6 +524,49 @@ class AndroidComposePreviewHost(private val backend: IdeServicesBackend) : Compo
         data class Ready(val lowered: LoweredComposePreview) : PreviewState
         data class NotInterpretable(val reasons: List<String>) : PreviewState
     }
+}
+
+private val lessonPerf = Log.logger("learn.perf")
+
+/**
+ * The one `learn.perf` line a lesson preview logs: how long from the preview starting to its card on screen,
+ * split into lowering (with how many polls it took while the libraries attached) and the first render. The
+ * process uptime says whether it ran right after the app started, when other startup work competes with it.
+ */
+private class LessonPreviewTiming {
+    private val startedMs = SystemClock.elapsedRealtime()
+    private var loweredMs = 0L
+    private var attempts = 0
+    private var logged = false
+
+    fun lowered(attempts: Int) {
+        loweredMs = SystemClock.elapsedRealtime()
+        this.attempts = attempts
+    }
+
+    fun onScreen() {
+        if (logged || loweredMs == 0L) return
+        logged = true
+        val now = SystemClock.elapsedRealtime()
+        lessonPerf.info(
+            "lesson card on screen ${seconds(now - startedMs)} after its preview started — lowering " +
+                "${seconds(loweredMs - startedMs)} ($attempts ${if (attempts == 1) "attempt" else "attempts"}), " +
+                "first render ${seconds(now - loweredMs)}; process up ${processUptime()}",
+        )
+    }
+
+    fun gaveUp(attempts: Int) {
+        if (logged) return
+        logged = true
+        lessonPerf.info(
+            "lesson preview not interpretable after ${seconds(SystemClock.elapsedRealtime() - startedMs)} " +
+                "($attempts polls); process up ${processUptime()}",
+        )
+    }
+
+    private fun seconds(ms: Long) = String.format(java.util.Locale.ROOT, "%.1fs", ms / 1000.0)
+
+    private fun processUptime() = seconds(SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis())
 }
 
 /**
@@ -535,7 +678,8 @@ private fun InProcessComposePreview(
 @Composable
 private fun RemoteComposePreview(
     client: ComposePreviewRemoteClient,
-    lowered: LoweredComposePreview,
+    /** Null while the preview is still lowering: the session opens anyway and gets the program when it arrives. */
+    lowered: LoweredComposePreview?,
     jars: Array<String>,
     resRoots: Array<String>,
     namespace: String,
@@ -544,7 +688,12 @@ private fun RemoteComposePreview(
     density: Float,
     night: Boolean,
     wrapContent: Boolean,
-    onUnavailable: () -> Unit,
+    /** Where this preview's last frame is kept ([PreviewFrameCache]): shown until the first live frame, then updated. */
+    frameKey: String? = null,
+    /** Called with why: `open_failed`, `error`, `gone` (`:preview` died or dropped the session), `stuck` (its main
+     *  thread hung on one task) or `timeout` (no frame within [REMOTE_FIRST_FRAME_CAP_MS]). */
+    onUnavailable: (cause: String) -> Unit,
+    timeline: PreviewOpenTimeline? = null,
     onPartialError: (String?) -> Unit,
     sandbox: List<String>,
     onSandboxFindings: (List<SandboxFinding>) -> Unit,
@@ -559,7 +708,20 @@ private fun RemoteComposePreview(
     // across a night/size change draws it (scaled) until the re-rendered one streams in.
     val cpKey = jars.joinToString("\n")
     val resKey = resRoots.joinToString("\n")
-    var frame by remember(client, cpKey, resKey, namespace) { mutableStateOf<Bitmap?>(null) }
+    // The latest STREAMED frame (the first frames, and every frame when direct rendering is unavailable). It is
+    // read only at DRAW time (the frame Box's drawBehind), so a new frame redraws the pane without recomposing it;
+    // [frameSize] is the composition's view of it and changes only when the frame's dimensions do.
+    val frameState = remember(client, cpKey, resKey, namespace) { mutableStateOf<Bitmap?>(null) }
+    var frameSize by remember(client, cpKey, resKey, namespace) { mutableStateOf<IntSize?>(null) }
+    // Direct rendering: once a content frame has streamed in, `:preview` renders straight into this pane's
+    // TextureView (setOutput), so an animating preview costs the IDE no Bitmap, GC or recomposition per frame —
+    // just compositing the texture. The streamed bitmap shows until the texture has its first buffer.
+    val textureReady = remember(client, cpKey, resKey, namespace) { mutableStateOf(false) }
+    val outputBox = remember(client, cpKey, resKey, namespace) { arrayOfNulls<android.view.Surface>(1) }
+    val textureBox = remember(client, cpKey, resKey, namespace) { arrayOfNulls<TextureView>(1) }
+    var outputEpoch by remember(client, cpKey, resKey, namespace) { mutableIntStateOf(0) }
+    // Bumped on every frame from either source: the last-frame cache saves once it stops moving.
+    val frameTick = remember(client, cpKey, resKey, namespace) { java.util.concurrent.atomic.AtomicLong(0) }
     // The measured content size (surface px) of a wrap-to-content preview — the `:preview` reports it so we crop
     // the fixed-surface frame to just the content and let the card size to it. Null for a fixed-size preview.
     var contentSize by remember(client, cpKey, resKey, namespace) { mutableStateOf<IntSize?>(null) }
@@ -570,126 +732,304 @@ private fun RemoteComposePreview(
     var sessionEpoch by remember(client, cpKey, resKey, namespace) { mutableIntStateOf(0) }
     val fallback by rememberUpdatedState(onUnavailable)
     val openLowered by rememberUpdatedState(lowered)
+    val pendingFrame = remember(client, cpKey, resKey, namespace) { java.util.concurrent.atomic.AtomicReference<Bitmap?>(null) }
+    val watch = remember(client, cpKey, resKey, namespace) { EndlessAnimationWatch() }
+    val animation = LocalPreviewAnimation.current
+    val paused by animation.paused
+    val onEndless by rememberUpdatedState(animation.onEndlessAnimation)
 
     // Open the session off the main thread (the :preview bind can block) and stream frames in; re-open ONLY on a
     // classpath / resource change — NOT on a program edit (→ update()) or a size/night change (→ resize()).
     DisposableEffect(client, cpKey, resKey, namespace) {
         var disposed = false
+        // A session that failed is closed; a healthy one is parked for the next preview with the same key, so a
+        // switch to another variant or file (or back) reuses its off-screen display and composition.
+        var broken = false
+        val poolKey = listOf(cpKey, resKey, namespace, wrapContent.toString(), sandbox.joinToString(",")).joinToString("\u0000")
+        fun release(s: ComposePreviewRemoteClient.Session) = if (broken) s.close() else client.park(s, poolKey)
         val sink = object : ComposePreviewRemoteClient.FrameSink {
-            override fun onFrame(bitmap: Bitmap, seq: Long) { main.post { frame = bitmap } }
+            override fun onFrame(bitmap: Bitmap, seq: Long) {
+                timeline?.finish("remote")
+                watch.onFrame(SystemClock.uptimeMillis())
+                frameTick.incrementAndGet()
+                // Coalesce: at most one frame post queued on main; a frame arriving before it runs replaces the
+                // pending one instead of queueing a second redraw of the pane.
+                if (pendingFrame.getAndSet(bitmap) == null) main.post {
+                    val b = pendingFrame.getAndSet(null) ?: return@post
+                    frameState.value = b
+                    val size = IntSize(b.width, b.height)
+                    // A new size (a resize recreated `:preview`'s display): the texture's buffers are the old size
+                    // until `:preview` re-attaches, so show the streamed frame meanwhile.
+                    if (frameSize != size) { frameSize = size; textureReady.value = false }
+                }
+            }
             override fun onError(message: String) {
                 // The fallback is deliberate — a fatal remote failure may be remote-only, and in-process may well
                 // render it fine, so this is a recovery path rather than something to report. But the message
                 // used to vanish entirely, which made an isolated-render failure impossible to diagnose; if the
                 // in-process attempt fails too, IT reports the problem through the usual chip.
                 remoteLog.warn("isolated preview render failed, falling back in-process: $message")
-                main.post { fallback() }
+                broken = true
+                main.post { fallback("error") }
             }
             override fun onContentSize(widthPx: Int, heightPx: Int) { main.post { contentSize = IntSize(widthPx, heightPx) } }
             override fun onPartialError(message: String?) { main.post { partial(message) } }
             override fun onSandboxFindings(findings2: List<SandboxFinding>) { main.post { findings(findings2) } }
         }
+        timeline?.mark("openStart")
         Thread {
-            val s = client.openSession(
+            val reused = client.takeParked(poolKey, sink)
+            if (reused != null) timeline?.mark("reused")
+            val s = reused ?: client.openSession(
                 openLowered, widthPx, heightPx, density, night, sink, jars, resRoots, namespace,
                 wrapContent = wrapContent, sandbox = sandbox.toTypedArray(),
             )
+            timeline?.mark("openDone")
             main.post {
-                if (disposed) { s?.close() }
-                else { sessionBox[0] = s; sessionEpoch++; if (s == null) fallback() }
+                if (disposed) { s?.let(::release) }
+                else { sessionBox[0] = s; sessionEpoch++; if (s == null) fallback("open_failed") }
             }
         }.apply { isDaemon = true; name = "compose-preview-open"; start() }
-        onDispose { disposed = true; sessionBox[0]?.close(); sessionBox[0] = null }
+        onDispose { disposed = true; sessionBox[0]?.let(::release); sessionBox[0] = null }
     }
     // Live edit: push the re-lowered program to the running session (off main — update makes a Binder call).
     LaunchedEffect(sessionEpoch, lowered) {
         val s = sessionBox[0] ?: return@LaunchedEffect
-        withContext(Dispatchers.IO) { s.update(lowered) }
+        val program = lowered ?: return@LaunchedEffect
+        watch.onActivity(SystemClock.uptimeMillis())
+        withContext(Dispatchers.IO) { s.update(program) }
+    }
+    // Pause / resume the session's animations with the pane, and pause the pane when the preview animates nonstop
+    // (no edit or input) for a while: an endless animation otherwise keeps both processes rendering and the IDE
+    // redrawing for as long as the preview is on screen, which froze low-end phones (material3's
+    // CircularWavyProgressIndicator moves its wave forever, even at a fixed progress).
+    LaunchedEffect(sessionEpoch, paused) {
+        val s = sessionBox[0] ?: return@LaunchedEffect
+        withContext(Dispatchers.IO) { s.setPaused(paused) }
+        if (paused) return@LaunchedEffect
+        watch.onActivity(SystemClock.uptimeMillis())
+        while (true) {
+            delay(ENDLESS_ANIMATION_CHECK_MS)
+            if (watch.isEndless(SystemClock.uptimeMillis())) {
+                remoteLog.info("preview animated nonstop for ${EndlessAnimationWatch.PAUSE_AFTER_MS}ms with no edits or input: pausing it")
+                onEndless()
+                break
+            }
+        }
     }
     // Size / night change: re-target the LIVE session instead of re-opening (a night toggle re-renders on the same
     // off-screen surface; a size change recreates it in `:preview`). oneway, so hop off main. Also fires right
     // after each open with the opened values — a harmless no-op in `:preview` when nothing actually changed.
     LaunchedEffect(sessionEpoch, widthPx, heightPx, density, night) {
         val s = sessionBox[0] ?: return@LaunchedEffect
+        watch.onActivity(SystemClock.uptimeMillis()) // a rotate / night toggle: the user is looking at it
         withContext(Dispatchers.IO) { s.resize(widthPx, heightPx, density, night) }
     }
-    // First-frame watchdog: no frame within the deadline → fall back in-process.
-    LaunchedEffect(sessionEpoch) {
-        if (sessionBox[0] != null) { delay(REMOTE_FIRST_FRAME_TIMEOUT_MS); if (frame == null) fallback() }
+    // First-frame watchdog. Counted from when the session has a program: one opened ahead of its lowering has
+    // nothing to draw until then. Past [REMOTE_FIRST_FRAME_TIMEOUT_MS] without a frame it asks `:preview` whether it
+    // is still there rather than giving up: it used to fall back at 6 s, and on a slow device (or with a heavy first
+    // composition) the in-process fallback then redid the whole render inside the IDE, so the wait grew by another
+    // render on the IDE's own main thread. It falls back when `:preview` is gone, or at [REMOTE_FIRST_FRAME_CAP_MS].
+    LaunchedEffect(sessionEpoch, lowered != null) {
+        val s = sessionBox[0] ?: return@LaunchedEffect
+        if (lowered == null) return@LaunchedEffect
+        delay(REMOTE_FIRST_FRAME_TIMEOUT_MS)
+        var waited = REMOTE_FIRST_FRAME_TIMEOUT_MS
+        while (frameSize == null) {
+            val busy = withContext(Dispatchers.IO) { s.busyForMs() }
+            // Only a `:preview` that is gone is given up on early. One that answers keeps its session: a heavy first
+            // composition is one long main-thread task, so "busy" alone can't tell slow from hung, and in-process
+            // would run that same composition on the IDE's main thread. At the cap, the cause says which it was.
+            val cause = when {
+                busy == null || busy < 0 -> "gone"
+                waited < REMOTE_FIRST_FRAME_CAP_MS -> null
+                busy >= REMOTE_STUCK_MS -> "stuck"
+                else -> "timeout"
+            }
+            // The first frame may have landed during that Binder call.
+            if (frameSize != null) break
+            if (cause != null) {
+                remoteLog.warn("no first frame from :preview after ${waited}ms ($cause, main thread busy ${busy ?: "?"}ms): falling back in-process")
+                fallback(cause)
+                return@LaunchedEffect
+            }
+            delay(REMOTE_WATCH_POLL_MS)
+            waited += REMOTE_WATCH_POLL_MS
+        }
+    }
+    // Hand the pane's TextureView surface to the session once a content frame has streamed in (`:preview` applies it
+    // after its next content frame too). Re-sent when the surface or the session changes; detached when the surface
+    // is destroyed (onSurfaceTextureDestroyed) and when the session is parked (clearProgram).
+    // Keyed on the frame SIZE: after a resize `:preview` waits for this re-send, which runs after the AndroidView's
+    // update block has resized the texture's buffers.
+    LaunchedEffect(sessionEpoch, outputEpoch, frameSize) {
+        val s = sessionBox[0] ?: return@LaunchedEffect
+        val out = outputBox[0] ?: return@LaunchedEffect
+        val dims = frameSize ?: return@LaunchedEffect
+        textureBox[0]?.surfaceTexture?.setDefaultBufferSize(dims.width, dims.height)
+        withContext(Dispatchers.IO) { s.setOutput(out) }
     }
 
     // A wrap-to-content preview renders into the fixed device-sized surface with the composable measured at its
     // intrinsic size, top-left. Show only the reported content rect so the card shows just the content (at its own
-    // aspect) instead of the full device surface with empty space below/right. Cropped at DRAW time (a painter
-    // with a source rect): copying each streamed frame into a new cropped Bitmap cost a GPU copy + an allocation
-    // on the UI thread per frame, i.e. 60 a second while the preview animates.
-    val full = frame
+    // aspect) instead of the full device surface with empty space below/right. Cropped at DRAW time (a source rect
+    // for the streamed bitmap, a transform for the texture): copying each frame into a new cropped Bitmap cost a
+    // GPU copy + an allocation on the UI thread per frame.
+    val dims = frameSize
     val cs = contentSize
-    val crop = if (full != null && wrapContent && cs != null && cs.width > 0 && cs.height > 0 &&
-        (cs.width < full.width || cs.height < full.height)
-    ) IntSize(cs.width.coerceAtMost(full.width), cs.height.coerceAtMost(full.height)) else null
-    val image = remember(full) { full?.asImageBitmap() }
-    val painter = remember(image, crop) {
-        image?.let { BitmapPainter(it, IntOffset.Zero, crop ?: IntSize(it.width, it.height)) }
-    }
+    val crop = if (dims != null && wrapContent && cs != null && cs.width > 0 && cs.height > 0 &&
+        (cs.width < dims.width || cs.height < dims.height)
+    ) IntSize(cs.width.coerceAtMost(dims.width), cs.height.coerceAtMost(dims.height)) else null
+    val shown = crop ?: dims
+    val latestShown by rememberUpdatedState(shown)
+    val latestCrop by rememberUpdatedState(crop)
     Box(modifier, contentAlignment = Alignment.Center) {
-        if (painter != null) {
-            // The frame is drawn scaled to the pane width (ContentScale.FillWidth). Forward each pointer event to
-            // the remote session, mapped to the off-screen canvas px. We use a NATIVE pointerInput (not
-            // pointerInteropFilter): PointerInputScope guarantees `change.position` lies within (0,0)..`size`, so
-            // the fraction position/size is exact regardless of the preview surface's graphicsLayer fit/zoom
-            // SCALE and the previewed density — pointerInteropFilter reported coordinates in a scale-mismatched
-            // space, so taps landed increasingly above the touch toward the bottom of the preview.
-            val bw = painter.intrinsicSize.width.toInt()
-            val bh = painter.intrinsicSize.height.toInt()
+        if (dims != null && shown != null) {
+            // The frame is drawn scaled to the pane width. Forward each pointer event to the remote session, mapped
+            // to the off-screen canvas px. We use a NATIVE pointerInput (not pointerInteropFilter): PointerInputScope
+            // guarantees `change.position` lies within (0,0)..`size`, so the fraction position/size is exact
+            // regardless of the preview surface's graphicsLayer fit/zoom SCALE and the previewed density —
+            // pointerInteropFilter reported coordinates in a scale-mismatched space, so taps landed increasingly
+            // above the touch toward the bottom of the preview.
+            val bw = shown.width
+            val bh = shown.height
             val focusRequester = remember { FocusRequester() }
-            Image(
-                painter = painter,
-                contentDescription = null,
-                contentScale = ContentScale.FillWidth,
-                modifier = Modifier
+            Box(
+                Modifier
                     .fillMaxWidth()
-                    .focusRequester(focusRequester)
-                    .focusable()
-                    // Forward key events (hardware keyboard, nav/shortcut keys, onKeyEvent handlers) to the focused
-                    // preview. Don't swallow BACK, so the user can still navigate out. Soft-keyboard TEXT entry
-                    // (commitText) is a separate IME bridge — see docs.
-                    .onPreviewKeyEvent { ev ->
-                        val s = sessionBox[0]
-                        val ke = ev.nativeKeyEvent
-                        if (s != null && ke.keyCode != AndroidKeyEvent.KEYCODE_BACK) {
-                            s.dispatchKey(ke.action, ke.keyCode, ke.metaState, ke.eventTime)
-                            true
-                        } else false
-                    }
-                    // Re-launched on a surface resize (the canvas px change); the session is read live from the box.
-                    .pointerInput(bw, bh) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val change = awaitPointerEvent().changes.firstOrNull() ?: continue
-                                val s = sessionBox[0]
-                                if (s != null && size.width > 0 && size.height > 0) {
-                                    val action = when {
-                                        change.changedToDownIgnoreConsumed() -> AndroidMotionEvent.ACTION_DOWN
-                                        change.changedToUpIgnoreConsumed() -> AndroidMotionEvent.ACTION_UP
-                                        else -> AndroidMotionEvent.ACTION_MOVE
-                                    }
-                                    // Tap focuses the preview so keyboard/nav keys route to it (tap elsewhere to leave).
-                                    if (action == AndroidMotionEvent.ACTION_DOWN) runCatching { focusRequester.requestFocus() }
-                                    // position ∈ (0,0)..size (guaranteed by PointerInputScope) → exact fraction → canvas px.
-                                    val cx = (change.position.x / size.width).coerceIn(0f, 1f) * bw
-                                    val cy = (change.position.y / size.height).coerceIn(0f, 1f) * bh
-                                    s.dispatchInput(action, cx, cy, change.id.value.toInt(), change.uptimeMillis)
+                    .aspectRatio(bw.toFloat() / bh.toFloat())
+                    // The streamed frame, read here (draw phase) so a new one only redraws. Hidden once the texture
+                    // shows: a frame can be partly transparent, and a stale bitmap must not show through it.
+                    .drawBehind {
+                        if (textureReady.value) return@drawBehind
+                        val b = frameState.value ?: return@drawBehind
+                        val src = latestShown ?: return@drawBehind
+                        drawImage(
+                            b.asImageBitmap(),
+                            srcOffset = IntOffset.Zero,
+                            srcSize = IntSize(src.width.coerceAtMost(b.width), src.height.coerceAtMost(b.height)),
+                            dstSize = IntSize(this.size.width.toInt(), this.size.height.toInt()),
+                        )
+                    },
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = false
+                            textureBox[0] = this
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    frameSizeOf(frameState.value)?.let { st.setDefaultBufferSize(it.width, it.height) }
+                                    outputBox[0] = android.view.Surface(st)
+                                    outputEpoch++
+                                }
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    // Detach first (oneway, ordered before anything sent later on this binder), so
+                                    // `:preview` stops rendering into a surface that is about to be released.
+                                    val out = outputBox[0]
+                                    outputBox[0] = null
+                                    sessionBox[0]?.setOutput(null)
+                                    out?.release()
+                                    textureReady.value = false
+                                    outputEpoch++
+                                    return true
+                                }
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                    timeline?.finish("remote")
+                                    watch.onFrame(SystemClock.uptimeMillis())
+                                    frameTick.incrementAndGet()
+                                    if (!textureReady.value) textureReady.value = true
                                 }
                             }
                         }
                     },
-            )
+                    modifier = Modifier.matchParentSize(),
+                    update = { tv ->
+                        // `:preview` renders the whole surface into the buffer; size the buffers to it and show only
+                        // the cropped top-left rect by scaling the texture up within the view.
+                        tv.surfaceTexture?.setDefaultBufferSize(dims.width, dims.height)
+                        tv.setTransform(Matrix().apply {
+                            setScale(dims.width.toFloat() / shown.width, dims.height.toFloat() / shown.height)
+                        })
+                    },
+                    onRelease = { tv -> if (textureBox[0] === tv) textureBox[0] = null },
+                )
+                // Input goes to an overlay on top of the texture, so the View never sees (or eats) it.
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .focusRequester(focusRequester)
+                        .focusable()
+                        // Forward key events (hardware keyboard, nav/shortcut keys, onKeyEvent handlers) to the
+                        // focused preview. Don't swallow BACK, so the user can still navigate out. Soft-keyboard TEXT
+                        // entry (commitText) is a separate IME bridge — see docs.
+                        .onPreviewKeyEvent { ev ->
+                            val s = sessionBox[0]
+                            val ke = ev.nativeKeyEvent
+                            if (s != null && ke.keyCode != AndroidKeyEvent.KEYCODE_BACK) {
+                                watch.onActivity(SystemClock.uptimeMillis())
+                                s.dispatchKey(ke.action, ke.keyCode, ke.metaState, ke.eventTime)
+                                true
+                            } else false
+                        }
+                        // Re-launched on a surface resize (the canvas px change); the session is read live from the box.
+                        .pointerInput(bw, bh) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val change = awaitPointerEvent().changes.firstOrNull() ?: continue
+                                    val s = sessionBox[0]
+                                    if (s != null && size.width > 0 && size.height > 0) {
+                                        val action = when {
+                                            change.changedToDownIgnoreConsumed() -> AndroidMotionEvent.ACTION_DOWN
+                                            change.changedToUpIgnoreConsumed() -> AndroidMotionEvent.ACTION_UP
+                                            else -> AndroidMotionEvent.ACTION_MOVE
+                                        }
+                                        // Tap focuses the preview so keyboard/nav keys route to it (tap elsewhere to leave).
+                                        if (action == AndroidMotionEvent.ACTION_DOWN) runCatching { focusRequester.requestFocus() }
+                                        // position ∈ (0,0)..size (guaranteed by PointerInputScope) → exact fraction → canvas px.
+                                        val cx = (change.position.x / size.width).coerceIn(0f, 1f) * bw
+                                        val cy = (change.position.y / size.height).coerceIn(0f, 1f) * bh
+                                        watch.onActivity(SystemClock.uptimeMillis())
+                                        s.dispatchInput(action, cx, cy, change.id.value.toInt(), change.uptimeMillis)
+                                    }
+                                }
+                            }
+                        },
+                )
+            }
         } else {
-            CircularProgressIndicator(Modifier.size(28.dp))
+            LastFrameOrSpinner(frameKey, Modifier.fillMaxWidth()) { timeline?.mark("lastFrame") }
+        }
+    }
+    // Keep the frame on screen for the next open, once it has settled (not every frame of an animation): saved when
+    // no frame arrived for a full check interval. Read from the texture once it is showing (a one-off copy), else the
+    // streamed bitmap.
+    val context = LocalContext.current
+    LaunchedEffect(frameKey, sessionEpoch) {
+        val key = frameKey ?: return@LaunchedEffect
+        var seen = -1L
+        var saved = -1L
+        while (true) {
+            delay(FRAME_SAVE_SETTLE_MS)
+            val tick = frameTick.get()
+            if (tick == 0L || tick != seen) { seen = tick; continue }
+            if (tick == saved) continue
+            saved = tick
+            val tv = textureBox[0]
+            val shownNow = latestShown ?: continue
+            if (textureReady.value && tv != null && tv.isAvailable) {
+                val copy = runCatching { tv.getBitmap(shownNow.width, shownNow.height) }.getOrNull() ?: continue
+                PreviewFrameCache.save(context, key, copy, null, null)
+            } else {
+                val b = frameState.value ?: continue
+                PreviewFrameCache.save(context, key, b, latestCrop?.width, latestCrop?.height)
+            }
         }
     }
 }
+
+private fun frameSizeOf(b: Bitmap?): IntSize? = b?.let { IntSize(it.width, it.height) }
 
 /**
  * Render the lowered preview, expanding a `@PreviewParameter` into one stacked render per sample value (each in

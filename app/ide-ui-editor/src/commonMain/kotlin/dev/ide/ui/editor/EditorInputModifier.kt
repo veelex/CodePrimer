@@ -24,6 +24,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.onInterceptKeyBeforeSoftKeyboard
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -82,6 +83,8 @@ internal fun Modifier.editorInput(
     onFocusedChange: (Boolean) -> Unit,
     onDismissQuickDoc: () -> Unit,
     onPreviewKey: (KeyEvent) -> Boolean,
+    /** Keys taken before the soft keyboard sees them (Escape/Back closing the completion list). */
+    onPreImeKey: (KeyEvent) -> Boolean,
     onKey: (KeyEvent) -> Boolean,
     /** Mouse rest/link tracking for hover popups and Ctrl/⌘-click (see [EditorHoverState]). */
     hover: EditorHoverState,
@@ -97,6 +100,7 @@ internal fun Modifier.editorInput(
     .focusRequester(focus)
     .onFocusChanged { onFocusedChange(it.isFocused) }
     .focusable()
+    .onInterceptKeyBeforeSoftKeyboard(onPreImeKey)
     .onPreviewKeyEvent(onPreviewKey)
     .onKeyEvent(onKey)
     // pinch-to-zoom: a 2-finger gesture scales the editor font. Watched on the Initial pass (outer→inner) so a
@@ -170,7 +174,7 @@ internal fun Modifier.editorInput(
                 if (change.type == PointerType.Touch) continue
                 interaction.lastInputWasTouch = false
                 focus.requestFocus()
-                if (change.position.x >= gutterWidthPx) {
+                if (change.position.x >= geometry.gutterEdge()) {
                     val at = geometry.offsetAt(change.position)
                     val s = session.selection
                     if (s.collapsed || at !in s.min..s.max) session.setCaret(at)
@@ -277,7 +281,7 @@ internal fun Modifier.editorInput(
                     val triple = nearArm
                     // A tap on a gutter error/warning glyph opens that line's diagnostic sheet.
                     val gutterDiag =
-                        if (pos.x < gutterWidthPx) acts.diagnosticOnLine(geometry.lineAtY(pos.y)) else null
+                        if (pos.x < geometry.gutterEdge()) acts.diagnosticOnLine(geometry.lineAtY(pos.y)) else null
                     val stickyHit = geometry.stickyHeaderHit(pos)
                     when {
                         stickyHit != null -> { // tapped a pinned sticky header → jump to that declaration
@@ -367,7 +371,7 @@ internal fun Modifier.editorInput(
                 down.consume() // keep the scroll containers + detectTapGestures out of it
                 // Ctrl/⌘-click on an identifier: go to its declaration (the link the hover underlined).
                 val mods = currentEvent.keyboardModifiers
-                if ((mods.isCtrlPressed || mods.isMetaPressed) && down.position.x >= gutterWidthPx) {
+                if ((mods.isCtrlPressed || mods.isMetaPressed) && down.position.x >= geometry.gutterEdge()) {
                     val ch = hoveredChar(session, geometry, down.position, gutterWidthPx)
                     if (ch >= 0 && identifierRangeAt(session.doc.chars, ch) != null) {
                         hover.link = null
@@ -391,7 +395,7 @@ internal fun Modifier.editorInput(
                 interaction.mouseLastClickMs = down.uptimeMillis
                 interaction.mouseLastClickPos = down.position
                 // A click on a gutter error/warning glyph opens that line's diagnostic sheet.
-                val gutterDiag = if (down.position.x < gutterWidthPx)
+                val gutterDiag = if (down.position.x < geometry.gutterEdge())
                     acts.diagnosticOnLine(geometry.lineAtY(down.position.y)) else null
                 when {
                     interaction.mouseClicks == 1 && geometry.foldActionAt(down.position) -> {} // fold chevron / placeholder
@@ -419,6 +423,9 @@ internal fun Modifier.editorInput(
             interaction.lastInputWasTouch = true
             interaction.longPressed = false
             val handleRadius = 14.dp.toPx()
+            // The grab area is wider than the drawn 6dp dot: about Android's 48dp touch target, since a finger
+            // covers the dot it is aiming at (14dp was easy to miss, and the miss scrolled the code instead).
+            val grabRadius = 22.dp.toPx()
             // A handle grab must land ON the handle glyph, which is drawn BELOW its anchor line — so require the
             // touch to be at/below that line's bottom. Without this the grab circle reaches a few dp up into the
             // text, and a horizontal scroll swipe over the text would drag the caret/selection instead of
@@ -427,7 +434,7 @@ internal fun Modifier.editorInput(
                 val (_, x, top) = geometry.caretGeometry(offset)
                 val lineBottom = top + metrics.lineHeight
                 val center = Offset(x, lineBottom + handleRadius * 0.6f)
-                return down.position.y >= lineBottom && (down.position - center).getDistance() < handleRadius
+                return down.position.y >= lineBottom && (down.position - center).getDistance() < grabRadius
             }
 
             val sel = session.selection
@@ -439,17 +446,44 @@ internal fun Modifier.editorInput(
             }
             if (hit != null) {
                 down.consume()
-                // The handle sits ~a line below its anchor, so the finger covers the row below. Lift the
-                // hit-point back up to the anchored line so dragging tracks what you see.
-                val lift = metrics.lineHeight * 0.5f + handleRadius * 0.6f
-                drag(down.id) { change ->
-                    val off = geometry.offsetAt(change.position.copy(y = change.position.y - lift))
-                    when (hit) {
-                        'a' -> session.setSelectionRange(session.selection.max, off)
-                        'b' -> session.setSelectionRange(session.selection.min, off)
-                        else -> session.setCaret(off)
+                // The end being dragged, and the one that stays put (recorded now: see SelectionHandleDrag).
+                val (dragged, fixed) = when (hit) {
+                    'a' -> sel.min to sel.max
+                    'b' -> sel.max to sel.min
+                    else -> sel.start to null
+                }
+                fun caretPoint(offset: Int): SelectionHandleDrag.CaretPoint {
+                    val (_, x, top) = geometry.caretGeometry(offset)
+                    return SelectionHandleDrag.CaretPoint(x, top)
+                }
+                val start = caretPoint(dragged)
+                val handleDrag = SelectionHandleDrag(
+                    fixedEnd = fixed,
+                    start = dragged,
+                    grab = down.position,
+                    hotspot = Offset(start.x, start.rowTop + metrics.lineHeight / 2f),
+                    lineHeight = metrics.lineHeight,
+                    deadZone = viewConfiguration.touchSlop / 2,
+                    resistX = metrics.charWidth * 0.5f,
+                    resistY = metrics.lineHeight * 0.3f,
+                )
+                // The loupe shows the edge being dragged, which the finger and the handle both cover.
+                fun showLoupeAt(offset: Int) {
+                    val p = caretPoint(offset)
+                    interaction.loupeSource = Offset(p.x, p.rowTop + metrics.lineHeight / 2f)
+                }
+                try {
+                    drag(down.id) { change ->
+                        if (handleDrag.moveTo(change.position, geometry::offsetAt, ::caretPoint)) {
+                            val (from, to) = handleDrag.selection
+                            if (fixed == null) session.setCaret(to) else session.setSelectionRange(from, to)
+                        }
+                        // Not before the finger leaves the dead zone: a tap on a handle should not flash a loupe.
+                        if (handleDrag.started) showLoupeAt(handleDrag.moving)
+                        change.consume()
                     }
-                    change.consume()
+                } finally {
+                    interaction.loupeSource = null
                 }
                 return@awaitEachGesture
             }
@@ -483,6 +517,13 @@ internal fun Modifier.editorInput(
             // completes the long press, while travel past slop means the finger is panning after all — then the
             // long press is abandoned, the document is left exactly as it was, and the drag reaches the scroll
             // containers as if the press had never lingered.
+            //
+            // "Past slop" here is a wider [heldDrift], not touch slop: a hand held still for the long press still
+            // shakes, and at touch slop a few dp of that threw the word selection away (issue #1751). The scroll
+            // containers still claim the move at their own slop, so a drift inside [heldDrift] can nudge the view
+            // by a few dp; the selection survives it. So the decision is by distance, not by whether the move
+            // was consumed.
+            val heldDrift = maxOf(slop * 2, 24.dp.toPx())
             var panned = false
             var lifted = false
             while (true) {
@@ -491,7 +532,7 @@ internal fun Modifier.editorInput(
                 if (!change.pressed) {
                     lifted = true; break
                 }
-                if (change.isConsumed || (change.position - down.position).getDistance() > slop) {
+                if ((change.position - down.position).getDistance() > heldDrift) {
                     panned = true; break
                 }
             }
@@ -514,7 +555,7 @@ internal fun Modifier.editorInput(
  * nearest caret position, this is the character the pointer is ON.
  */
 internal fun hoveredChar(session: EditorSession, geometry: EditorGeometry, pos: Offset, gutterWidthPx: Float): Int {
-    if (pos.x < gutterWidthPx) return -1
+    if (pos.x < geometry.gutterEdge()) return -1
     val doc = session.doc
     val nearest = geometry.offsetAt(pos)
     val ch = if (geometry.caretGeometry(nearest).second > pos.x) nearest - 1 else nearest

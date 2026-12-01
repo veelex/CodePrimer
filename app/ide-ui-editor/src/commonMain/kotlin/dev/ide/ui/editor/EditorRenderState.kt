@@ -114,11 +114,18 @@ internal class EditorRenderState(private val session: EditorSession) {
     fun layoutFor(line: Int): TextLayoutResult =
         renderCache.layoutFor(line, session.doc, session.styles)
 
-    /** Per-number gutter layout, cached by the actual line number so real numbers render (not "0"/"00"/…). */
-    fun numberLayout(n: Int): TextLayoutResult =
-        gutterNumberCache.getOrPut(n) {
-            measurer.measure(AnnotatedString(n.toString()), style = gutterStyle, softWrap = false, maxLines = 1)
-        }
+    /**
+     * Per-number gutter layout, cached by the actual line number so real numbers render (not "0"/"00"/…). Bounded:
+     * it used to keep one layout per line number ever drawn until a zoom or theme change, so scrolling a 20k-line
+     * file held 20k Paragraphs. Past [GUTTER_NUMBER_CACHE_MAX] it starts over, which costs re-shaping the ~60
+     * visible numbers (about a millisecond) once per [GUTTER_NUMBER_CACHE_MAX] new numbers scrolled past.
+     */
+    fun numberLayout(n: Int): TextLayoutResult {
+        gutterNumberCache[n]?.let { return it }
+        if (gutterNumberCache.size >= GUTTER_NUMBER_CACHE_MAX) gutterNumberCache.clear()
+        return measurer.measure(AnnotatedString(n.toString()), style = gutterStyle, softWrap = false, maxLines = 1)
+            .also { gutterNumberCache[n] = it }
+    }
 
     /** A measured composite plus what it was built from, so an entry survives edits to other lines. */
     internal class CompositeEntry(
@@ -160,7 +167,7 @@ internal class EditorRenderState(private val session: EditorSession) {
 
     private fun measureComposite(line: Int, info: FoldedLineInfo, fm: FoldModel, doc: EditorDocument): TextLayoutResult {
         val text = fm.compositeText(line, doc)
-        val prefixLen = (info.prefixEnd - doc.lineStart(line)).coerceIn(0, text.length)
+        val prefixLen = fm.compositePrefixLength(line, doc).coerceAtMost(text.length)
         val phEnd = (prefixLen + info.placeholder.length).coerceAtMost(text.length)
         val ranges = ArrayList<AnnotatedString.Range<SpanStyle>>()
         for (sp in session.styles.spansFor(line)) {
@@ -293,3 +300,6 @@ internal fun rememberEditorRenderState(
     }
     return state
 }
+
+/** Most gutter line-number layouts [EditorRenderState.numberLayout] keeps (a few screens' worth). */
+internal const val GUTTER_NUMBER_CACHE_MAX = 512

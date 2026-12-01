@@ -1,6 +1,7 @@
 package dev.ide.core
 
 import dev.ide.ui.backend.RunGutter
+import dev.ide.ui.backend.keepBothName
 import dev.ide.ui.backend.TestOutput
 import dev.ide.analysis.ACTION_PROVIDER_EP
 import dev.ide.analysis.ANALYZER_EP
@@ -116,6 +117,7 @@ import dev.ide.core.sync.ExternalRepositories
 import dev.ide.core.sync.NoSyncProgress
 import dev.ide.core.sync.ProjectSyncOutcome
 import dev.ide.core.sync.ProjectSyncService
+import dev.ide.core.sync.SyncSnapshot
 import dev.ide.core.sync.SyncStamp
 import dev.ide.core.sync.UnrecognizedProjectMarker
 import dev.ide.core.templates.CalculatorSampleTemplate
@@ -178,6 +180,8 @@ import dev.ide.lang.jdt.JdtSourceAnalyzer
 import dev.ide.lang.jdt.compile.JdtBatchCompiler
 import dev.ide.lang.jdt.rename.JdtRename
 import dev.ide.lang.jdt.synthetic.SyntheticJavaSource
+import dev.ide.lang.kotlin.KotlinExplicitApiMode
+import dev.ide.lang.kotlin.build.KotlinFacet
 import dev.ide.lang.kotlin.KotlinLanguageBackend
 import dev.ide.lang.kotlin.KotlinPackageRewrite
 import dev.ide.lang.kotlin.KotlinSourceAnalyzer
@@ -249,6 +253,7 @@ import dev.ide.model.ResourceConflict
 import dev.ide.model.ResourceWrite
 import dev.ide.model.SdkResolution
 import dev.ide.model.contentRootsFor
+import dev.ide.model.derivedOutputDirs
 import dev.ide.model.impl.DefaultFileIconProvider
 import dev.ide.core.kmp.KmpShapes
 import dev.ide.core.kmp.KmpSwitch
@@ -314,6 +319,7 @@ import kotlin.io.path.writeText
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -326,6 +332,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -373,6 +380,20 @@ class IdeServices private constructor(
      *  backend points at this engine on project swap. */
     private val env: ApplicationEnvironment,
 ) : AutoCloseable {
+
+    // Declared first, ahead of every init block and initializer below: a stored property declared later is
+    // still null while those run, and these are read by [sourceRoots] / [apiLevelContext], which construction
+    // can reach. (Moving a lazily computed value into a stored property declared mid-class is how
+    // ProjectManager once lost its preferences.)
+    private class CachedRoots(val generation: Int, val roots: List<Path>)
+
+    /** [sourceRoots] per module, with the model revision each was read at. */
+    private val sourceRootsMemo = ConcurrentHashMap<ModuleId, CachedRoots>()
+
+    private class CachedApiLevelContext(val generation: Int, val at: Long, val value: ApiLevelContext?)
+
+    /** The last [apiLevelContext] per module, with the model revision and time it was read at. */
+    private val apiLevelContexts = ConcurrentHashMap<ModuleId, CachedApiLevelContext>()
     // The project-settings cache (see [cachedProjectSettings]), declared first: initializers below read settings.
     private val projectSettingsLock = Any()
     private var projectSettingsCache: java.util.Properties? = null
@@ -386,6 +407,7 @@ class IdeServices private constructor(
     internal var lastOpenPeak: MemSample? = null
     private val memLog = Log.logger("ide.mem")
     private val decorationLog by lazy { Log.logger("ide.editorDecorations") }
+    private val indexLog by lazy { Log.logger("index.repo") }
 
     // Platform ports resolved from the application service container the host ([ProjectManager]) registered
     // them on — not constructor-injected. Absent (desktop / a standalone test with no host) → null → the
@@ -403,6 +425,8 @@ class IdeServices private constructor(
     /** The host's Kotlin compiler backend (on device: the persistent forked VM). Absent → in-process. */
     private val kotlinCompilerBackend: KotlinCompilerBackend? =
         env.container.getServiceOrNull(KOTLIN_COMPILER_BACKEND)
+            // A host that carries the compiler compiled ahead of time (an iOS app, whose JVM only interprets).
+            ?: dev.ide.lang.kotlin.compile.KotlincNative.backend()
     private val realViewRuntime: RealViewRuntime? = env.container.getServiceOrNull(REAL_VIEW_RUNTIME)
 
     /** The build/run seam ([BuildRunner]): today an in-process runner; a future remote runner swaps in for
@@ -458,7 +482,10 @@ class IdeServices private constructor(
         val fromAnalyzers = platform.extensions.extensions(ANALYZER_EP).flatMap { it.languages }
         val fromProviders = platform.extensions.extensions(DIAGNOSTIC_PROVIDER_EP).flatMap { it.languages }
         // A declaration provider reads the same target, so a language it names needs the gate open too.
-        val fromNavigation = platform.extensions.extensions(dev.ide.analysis.DECLARATION_PROVIDER_EP).flatMap { it.languages }
+        val fromNavigation = platform.extensions.extensions(dev.ide.analysis.DECLARATION_PROVIDER_EP).flatMap { it.languages } +
+            platform.extensions.extensions(dev.ide.analysis.NAVIGATION_PROVIDER_EP).flatMap { it.languages } +
+            platform.extensions.extensions(dev.ide.analysis.REFERENCE_PROVIDER_EP).flatMap { it.languages } +
+            platform.extensions.extensions(dev.ide.analysis.RENAME_PROVIDER_EP).flatMap { it.languages }
         (fromAnalyzers + fromProviders + fromNavigation).toHashSet()
     }
 
@@ -487,10 +514,11 @@ class IdeServices private constructor(
     // On a 32-bit ARM process, serialize ALL background index-scope work (the initial build launch, per-save
     // reindex, warm-ups) onto ONE thread so it never fans across the shared pool alongside the editor — part of
     // collapsing concurrent heap churn away from the `ide-engine` thread to stop provoking the 32-bit-ART
-    // torn-reference SIGSEGV (see [dev.ide.platform.RuntimeInfo]). 64-bit / desktop keep the full Default pool.
+    // torn-reference SIGSEGV (see [dev.ide.platform.RuntimeInfo]). 64-bit / desktop keep one thread per core.
+    // Either way they are lowered-priority threads ([BackgroundThreads]), not the shared Default pool, so the
+    // index build yields the CPU to the UI thread and the GC on a slow phone instead of competing with them.
     private val indexDispatcher: CoroutineDispatcher =
-        if (dev.ide.platform.RuntimeInfo.is32Bit) Dispatchers.Default.limitedParallelism(1)
-        else Dispatchers.Default
+        if (dev.ide.platform.RuntimeInfo.is32Bit) sharedIndexDispatcher1 else sharedIndexDispatcher
     private val indexScope = CoroutineScope(SupervisorJob() + indexDispatcher)
 
     /** The project-open index build, so work that must not overlap its memory peak can wait for it. */
@@ -499,6 +527,43 @@ class IdeServices private constructor(
 
     /** The shared library/SDK segment store (see [indexService]). */
     private val indexCacheRoot: Path = (sharedCachesRoot ?: store.rootPath).resolve("caches").resolve("index")
+
+    /** Each content-keyed library `res/` folder of the last index scope, by its segment key. Read when a library
+     *  resource declaration's portable path is turned into a file ([EngineContext.libraryResourceRoot]). */
+    @Volatile private var libraryResourceRootsByKey: Map<String, Path> = emptyMap()
+
+    /** The editor index's scope (library jars, library res folders and their content ids), for a publisher. */
+    internal fun libraryIndexScope(): IndexScope = buildIndexScope()
+
+    /** Each library jar and `res/` folder in [scope] that has a content id, to its segment key. */
+    internal fun librarySegmentKeys(scope: IndexScope): Map<Path, String> =
+        scope.stableJarIds.filterKeys { it in scope.libraryJars }.mapValues { dev.ide.core.index.LibraryIndexRepository.jarKey(it.value) } +
+            scope.stableJarIds.filterKeys { it in scope.libraryResourceRoots }.mapValues { dev.ide.core.index.LibraryIndexRepository.resKey(it.value) } +
+            scope.stableJarIds.filterKeys { it in scope.sourceArchives }.mapValues { dev.ide.core.index.LibraryIndexRepository.srcKey(it.value) }
+
+    /** The index extensions this workspace runs (built-in and plugin-contributed), each with its version. */
+    internal fun indexExtensions() = platform.extensions.extensions(INDEX_EP)
+
+    /** Library jars' content ids, the path-free key of their index segments (cached beside the segments). */
+    private val jarContentIds by lazy { dev.ide.core.index.JarContentIds(indexCacheRoot.resolve(".jar-ids")) }
+
+    /** One index repository client per repository URL, so each remembers what it found missing. */
+    private val indexRepositories = java.util.concurrent.ConcurrentHashMap<String, dev.ide.core.index.LibraryIndexRepository>()
+
+    /**
+     * Download the prebuilt index segments of [scope]'s library jars that this cache lacks, before the pass would
+     * build them on the device. Only where the host allows prebuilt downloads (the "Download prebuilt libraries"
+     * setting, on a device); a failure just leaves them to be built here.
+     */
+    private fun prefetchLibraryIndexes(scope: IndexScope) {
+        val url = runCatching { androidTools?.dexPackUrl?.invoke() }.getOrNull() ?: return
+        val indexes = platform.extensions.extensions(INDEX_EP).associate { it.id.value to it.version }
+        indexRepositories.computeIfAbsent(url) { dev.ide.core.index.LibraryIndexRepository(baseUrl = it) }
+            .fetch(librarySegmentKeys(scope), indexCacheRoot, indexes, log = { indexLog.info(it) },
+                // Downloading (and unpacking) competes with a running build for a small device's CPU and network;
+                // wait it out. The pass that needs the segments waits with it, capped (BuildActivity.MAX_WAIT_MS).
+                beforeDownload = { kotlinx.coroutines.runBlocking { dev.ide.platform.BuildActivity.awaitIdle() } })
+    }
 
     /** The workspace index (class names, packages, members, source symbols). Built in the background. The index
      *  extensions are contributed app-global (see [registerStaticPlugins]); this just queries them. */
@@ -529,6 +594,8 @@ class IdeServices private constructor(
             // Library source archives feed only parameter names and javadoc; build them after each pass so they
             // never hold up readiness or the next pass (they were the costliest artifacts in the field).
             deferSourceArchives = true,
+            // A source root that is its module's own directory holds the build output too; keep it out of the index.
+            excludedDirs = { excludedDirs() },
         )
     }
 
@@ -579,6 +646,7 @@ class IdeServices private constructor(
         override val workspaceRoot get() = this@IdeServices.workspaceRoot
         override val sharedCachesRoot get() = this@IdeServices.sharedCachesRoot
         override val indexService get() = this@IdeServices.indexService
+        override fun libraryResourceRoot(segmentKey: String) = libraryResourceRootsByKey[segmentKey]
         override val keystoreRegistry get() = this@IdeServices.keystoreRegistry
         override val sdkManager get() = this@IdeServices.sdkManager
         override val dependencies get() = this@IdeServices.dependencies
@@ -597,6 +665,7 @@ class IdeServices private constructor(
 
         override fun sourceRoots(module: Module) = this@IdeServices.sourceRoots(module)
         override fun treeRoots(module: Module) = this@IdeServices.treeRoots(module)
+        override fun contentFilesUnder(root: Path) = this@IdeServices.contentFilesUnder(root)
         override fun overlayText(path: Path) = this@IdeServices.openDocuments[path]
         override fun openDocumentPaths(): Set<Path> = this@IdeServices.openDocuments.keys.toSet()
         override fun flushOpenDocuments() = this@IdeServices.flushOpenDocuments()
@@ -620,6 +689,10 @@ class IdeServices private constructor(
         }
 
         override fun projectJavaFiles() = this@IdeServices.projectJavaFiles()
+        override fun projectKotlinFiles() = this@IdeServices.projectFilesEndingWith(".kt")
+        override fun javaDeclarationAt(file: Path, text: String, offset: Int) = this@IdeServices.javaDeclarationAt(file, text, offset)
+        override fun javaDeclarationsAt(file: Path, text: String, offsets: List<Int>) = this@IdeServices.javaDeclarationsAt(file, text, offsets)
+        override fun pluginTarget(file: Path, text: String) = this@IdeServices.pluginTarget(file, text)
         override fun isValidJavaIdentifier(s: String) = this@IdeServices.isValidJavaIdentifier(s)
         override val composePreviewRunner get() = this@IdeServices.composePreviewRunner
         override fun analyzerFor(module: Module, language: LanguageId) =
@@ -648,6 +721,7 @@ class IdeServices private constructor(
 
         override fun invalidateAnalyzers() = this@IdeServices.invalidateAnalyzers()
         override fun resyncIndex() = this@IdeServices.resyncIndex(IndexPassTrigger.MODULE)
+        override fun requestReanalysis(paths: Collection<Path>?) = this@IdeServices.requestReanalysis(paths)
         override val events get() = this@IdeServices.events
     }
 
@@ -682,7 +756,11 @@ class IdeServices private constructor(
                         // A `.kt`/`.java` save may have added/removed a declaration (e.g. a `View` subclass) —
                         // refresh source-index snapshots (custom-view tag list). XML resource reindexes don't touch
                         // source declarations, so they skip the bump.
-                        if (!path.toString().endsWith(".xml")) bumpSourceIndexGeneration()
+                        // A file only a plugin's index reads (`.swift`) declares nothing those snapshots hold.
+                        val name = path.toString()
+                        if (name.endsWith(".java") || name.endsWith(".kt") || name.endsWith(".kts")) {
+                            bumpSourceIndexGeneration()
+                        }
                         if (path.toString().endsWith(".java")) javaIndexGeneration.incrementAndGet()
                     }
                 }
@@ -701,6 +779,11 @@ class IdeServices private constructor(
             override fun refreshOverlay(path: Path) = this@IdeServices.refreshOverlay(path)
 
             override fun isResourcePath(path: Path) = this@IdeServices.isResourcePath(path)
+            override fun isPluginIndexedSource(path: Path): Boolean {
+                val suffixes = (indexService as? IndexServiceImpl)?.extraSourceSuffixes ?: return false
+                val name = path.fileName?.toString() ?: return false
+                return suffixes.any { name.endsWith(it) }
+            }
             override fun configurationChanged() {
                 // Seam for out-of-process engines: configuration-change hints hang off here (a no-op until a
                 // listener is attached).
@@ -976,10 +1059,7 @@ class IdeServices private constructor(
     /** Cheap check (bounded, short-circuiting) for any `.kt` under the project's source roots. */
     fun hasKotlinSources(): Boolean = runCatching {
         modules().any { m ->
-            sourceRoots(m).any { root ->
-                Files.exists(root) && Files.walk(root)
-                    .use { s -> s.anyMatch { it.fileName?.toString()?.endsWith(".kt") == true } }
-            }
+            sourceRoots(m).any { root -> contentFilesUnder(root).any { it.fileName?.toString()?.endsWith(".kt") == true } }
         }
     }.getOrDefault(false)
 
@@ -1011,23 +1091,44 @@ class IdeServices private constructor(
         val jdt = modules().map { analyzerFor(it) }.filterIsInstance<JvmIndexScopeProvider>()
         val libraryJars =
             (jdt.flatMap { it.classpathJarPaths } + listOfNotNull(BundledKotlinStdlib.jar())).distinct()
+        val sourceArchives = jdt.flatMap { it.librarySourceArchives }.distinct()
+        val libraryResourceRoots = modules().flatMap { m ->
+            if (m.facets.get(AndroidFacet.KEY) != null) runCatching {
+                AndroidResources.libraryResourceDirs(m, store.workspace)
+            }.getOrDefault(emptyList())
+            else emptyList()
+        }.distinct()
+        return buildScope(jdt, libraryJars, sourceArchives, libraryResourceRoots).also { scope ->
+            libraryResourceRootsByKey = scope.libraryResourceRoots.mapNotNull { root ->
+                scope.stableJarIds[root]?.let { dev.ide.core.index.LibraryIndexRepository.resKey(it) to root }
+            }.toMap()
+        }
+    }
+
+    private fun buildScope(
+        jdt: List<JvmIndexScopeProvider>, libraryJars: List<Path>, sourceArchives: List<Path>, libraryResourceRoots: List<Path>,
+    ): IndexScope {
         return IndexScope(
             sourceRoots = jdt.flatMap { it.sourceRootPaths }.distinct(),
             // The bundled kotlin-stdlib is always in scope (even for an editor-only Kotlin project that never
             // declared the dependency) so the Kotlin backend's callable/type-shape indexes carry `println`/
             // `listOf`/`String.trim`/… — the backend is a pure index consumer with no live stdlib jar scan.
             libraryJars = libraryJars,
-            // Bundled/SDK jars (android.jar + desugar stubs, the bundled kotlin-stdlib) are re-extracted from
-            // app assets, so their on-disk mtime is not stable across launches and the default path+size+mtime
-            // key re-indexes them every cold start (android.jar alone is ~90% of all index entries). Give them a
-            // PATH-free `<name>-<size>` key so the segment is reused across launches (and later matches a prebuilt
-            // segment shipped under the same id). Keyed by the same Path objects that appear in [libraryJars].
-            stableJarIds = libraryJars.mapNotNull { p -> bundledStableJarId(p)?.let { p to it } }
-                .toMap(),
+            // Every jar is keyed by its CONTENT ([JarContentIds]), not its path and modified time: the bundled jars
+            // are re-extracted from app assets (unstable mtime), the bundled kotlin-stdlib exists at more than one
+            // path, and a segment built for the same jar anywhere (another project, the APK's prebuilt segments,
+            // the index repository via [prefetchLibraryIndexes]) has to be the one looked up here.
+            stableJarIds = (libraryJars.mapNotNull { p -> jarContentIds.idOf(p)?.let { p to it } } +
+                // A Maven AAR's res/ folder is keyed by the AAR's content, like its jars (the same map keys both;
+                // see IndexScope), so its segments are shared and can be prebuilt. Other res roots keep their key.
+                libraryResourceRoots.mapNotNull { r -> aarOf(r)?.let { jarContentIds.idOf(it) }?.let { r to it } } +
+                // A library's -sources.jar likewise (the source-doc index: parameter names and javadoc).
+                sourceArchives.filter { Files.isRegularFile(it) }.mapNotNull { a -> jarContentIds.idOf(a)?.let { a to it } })
+                .toMap().also { jarContentIds.flush() },
             jdkHome = jdt.firstNotNullOfOrNull { it.jdkHome },
             // Attached library/SDK SOURCE archives (incl. the downloaded JDK src.zip, folded in by the JDT
             // branch of analyzerFor) → the source-doc index: real param names + javadoc/KDoc.
-            sourceArchives = jdt.flatMap { it.librarySourceArchives }.distinct(),
+            sourceArchives = sourceArchives,
             // Index res/ XML. The project's OWN + dependency-module res goes to the resident source side
             // (editable); immutable dependency/AAR res goes to disk segments ([libraryResourceRoots]) so a
             // Material/AndroidX resource set (a ~600 KB merged values.xml + hundreds of files) is parsed once
@@ -1040,15 +1141,15 @@ class IdeServices private constructor(
                 }.getOrDefault(emptyList())
                 else resourceRoots(m)
             }.distinct(),
-            libraryResourceRoots = modules().flatMap { m ->
-                if (m.facets.get(AndroidFacet.KEY) != null) runCatching {
-                    AndroidResources.libraryResourceDirs(
-                        m, store.workspace
-                    )
-                }.getOrDefault(emptyList())
-                else emptyList()
-            }.distinct(),
+            libraryResourceRoots = libraryResourceRoots,
         )
+    }
+
+    /** The `.aar` a dependency `res/` folder was exploded from (`<a>-<v>.aar` beside `<a>-<v>-exploded/res`). */
+    private fun aarOf(res: Path): Path? {
+        val exploded = res.parent ?: return null
+        val name = exploded.fileName?.toString()?.takeIf { it.endsWith("-exploded") } ?: return null
+        return exploded.resolveSibling(name.removeSuffix("-exploded") + ".aar").takeIf { Files.isRegularFile(it) }
     }
 
     /** How long a resync waits before starting, so a burst of commits (a reconcile loop) becomes one pass. */
@@ -1087,10 +1188,21 @@ class IdeServices private constructor(
             val start = System.nanoTime()
             val scope = runCatching { buildIndexScope() }.getOrElse { return }
             val scoped = System.nanoTime()
+            // Alongside the pass where memory allows, after it where it is tight (two peaks must not stack there).
+            if (!DeviceMemory.isLow) prewarmResourceRepositories()
             runCatching {
                 if (invalidate) indexService.invalidate()
+                // Every pass, not only the project-open one, waits for the app's prebuilt segments to be fully
+                // unpacked (once per app version; a marker check after that). A pass that started while they were
+                // still being copied found some of android.jar's segments missing and rebuilt them on the phone
+                // (~100 s on a 2 GB device). Synchronized, so a second engine in the process waits for the first.
+                if (androidTools != null) PrebuiltIndexSegments.ensureInstalled(indexCacheRoot)
+                prefetchLibraryIndexes(scope)
                 indexService.ensureUpToDate(scope)
             }
+            if (DeviceMemory.isLow) prewarmResourceRepositories()
+            // After the pass, not beside it: the editor waits for the indexes, nothing waits for this.
+            prewarmLayoutPreview()
             val end = System.nanoTime()
             val pass = (indexService as? IndexServiceImpl)?.lastPass
             val kinds = pass?.built.orEmpty().map { it to builtKind(it, store.rootPath, sharedCachesRoot) }
@@ -1198,7 +1310,8 @@ class IdeServices private constructor(
      * the Kotlin compiler warm-up all read it, so it stays engine-owned and is reached via [EngineContext].
      */
     val compileBootClasspath: List<Path> =
-        listOfNotNull(androidTools?.androidJar) + (androidTools?.desugarStubs ?: emptyList())
+        if (androidTools != null) listOfNotNull(androidTools.androidJar) + androidTools.desugarStubs
+        else BundledAndroidToolchain.bootClasspathWithoutHostJdk()
 
     /**
      * The compile boot classpath for a SINGLE module — its resolved platform SDK ([SdkResolution]) rather
@@ -1300,9 +1413,7 @@ class IdeServices private constructor(
             .filter { ContentRole.SOURCE in it.roles || ContentRole.GENERATED in it.roles }
             .map { Paths.get(it.dir.path) }
             .any { root ->
-                Files.isDirectory(root) && runCatching {
-                    Files.walk(root).use { s -> s.anyMatch { it.toString().endsWith(".kt") } }
-                }.getOrDefault(false)
+                contentFilesUnder(root).any { it.toString().endsWith(".kt") }
             }
 
     /**
@@ -1374,11 +1485,33 @@ class IdeServices private constructor(
      */
     private val diskBaselines = ConcurrentHashMap<Path, String>()
 
+    /** Saved versions of the project's files, kept beside it (see [LocalHistory]). */
+    val localHistory: LocalHistory by lazy { LocalHistory(store.rootPath.resolve(".platform/local-history"), store.rootPath) }
+
     /** [text] is both the overlay for [norm] and what its file holds. */
     private fun putInStep(norm: Path, text: String) {
         openDocuments[norm] = text
         diskBaselines[norm] = text
         overlayChanged(norm)
+    }
+
+    private val _reanalysisEpoch = MutableStateFlow(0)
+
+    /**
+     * Bumped each time something asked for the open files to be analyzed again ([requestReanalysis]). The editor
+     * collects it and runs a pass over its tabs. A flow rather than a call into the UI because the engine holds
+     * no reference to the editor, and a conflating one because several requests in a row need only one pass.
+     */
+    val reanalysisEpoch: StateFlow<Int> get() = _reanalysisEpoch
+
+    /**
+     * Ask the editor to re-analyze the open files among [paths], or all of them when [paths] is null. A request
+     * naming no open file does nothing: a closed file shows no diagnostics, and is analyzed when it opens.
+     * "Open" is what holds a live buffer here, which is every editor tab.
+     */
+    fun requestReanalysis(paths: Collection<Path>?) {
+        if (paths != null && paths.none { openDocuments.containsKey(it.toAbsolutePath().normalize()) }) return
+        _reanalysisEpoch.update { it + 1 }
     }
 
     /** Called by the editor on every change so cross-file analysis sees the latest text. */
@@ -1448,6 +1581,7 @@ class IdeServices private constructor(
     fun documentClosed(file: Path) {
         val norm = file.toAbsolutePath().normalize()
         diskBaselines.remove(norm)
+        env.languageServers.documentClosed(norm)
         if (openDocuments.remove(norm) == null) return
         // Same reason as [updateDocument]: dropping a `res/` buffer changes what the synthetic `R` resolves,
         // and dropping a Kotlin buffer puts its light classes back on what disk holds.
@@ -1496,7 +1630,9 @@ class IdeServices private constructor(
         overlayChanged(path)
         path.parent?.let { Files.createDirectories(it) }
         path.writeText(text)
-        diskBaselines[path] = text
+        // What the save replaced, as last read or written, kept with the new text in local history.
+        val before = diskBaselines.put(path, text)
+        runCatching { localHistory.recordSave(path, before, text) }
         events.fileChanged(path, text)
     }
 
@@ -1668,6 +1804,11 @@ class IdeServices private constructor(
     // the symbol service — which caches by list identity — picks up resource changes.
     private val kotlinSyntheticCache = ConcurrentHashMap<String, List<SyntheticClass>>()
 
+    /** The `R` classes [module]'s code can name: its own and one per library package, each holding what that
+     *  package declares. For the fix that points a resource read through the wrong `R` at the right one. */
+    internal fun rClassesFor(module: Module): List<SyntheticClass> =
+        runCatching { kotlinSyntheticClasses(module) }.getOrDefault(emptyList()).filter { it.fqName.endsWith(".R") }
+
     /**
      * The synthetic ("light") classes a Kotlin file in [module] should resolve — Android `R`/`BuildConfig`,
      * ViewBinding, etc. — but NOT the Kotlin `<File>Kt` facades: those are Java-visible shapes of this
@@ -1703,6 +1844,7 @@ class IdeServices private constructor(
     /** Drop the cached synthetic classes so the next analyze/complete regenerates them (e.g. after a res edit),
      *  and list the Kotlin source roots again (files may have come or gone). */
     fun invalidateSyntheticClasses() {
+        resFilesEpoch.incrementAndGet() // files may have come or gone under res/: re-walk before trusting the repo
         kotlinLightClasses.rescan()
         kotlinLightGeneration.incrementAndGet()
         invalidateResourceSynthetics()
@@ -1738,7 +1880,10 @@ class IdeServices private constructor(
         syntheticCache = null
         kotlinSyntheticCache.clear()
         repoCache.clear()
+        resDiskFingerprints.clear()
+        resourceModel.clear()
         customViewCache.clear()
+        runtimeLibsCache.clear()
         frameworkResCache.clear()
     }
 
@@ -1882,16 +2027,6 @@ class IdeServices private constructor(
             isKotlinPath(path) -> kotlinLightGeneration.incrementAndGet()
             path.toString().endsWith(".java") -> javaBufferGeneration.incrementAndGet()
         }
-    }
-
-    /** The IDE's stable, path-free index-segment key for a BUNDLED jar (android.jar / desugar stubs / the
-     *  bundled kotlin-stdlib; re-extracted from assets, so mtime is unstable), or null for a normal jar. */
-    private fun bundledStableJarId(p: Path): String? {
-        val norm = p.toAbsolutePath().normalize().toString()
-        val bundled = (compileBootClasspath + listOfNotNull(BundledKotlinStdlib.jar()))
-            .map { it.toAbsolutePath().normalize().toString() }
-        if (norm !in bundled) return null
-        return PrebuiltIndexSegments.stableId(p)
     }
 
     private fun fqcnOf(path: Path, text: String): String? {
@@ -2165,8 +2300,25 @@ class IdeServices private constructor(
     internal val projectSync: ProjectSyncService
         get() = store.workspaceContainer.getService(PROJECT_SYNC_SERVICE)
 
-    /** True when this project's model comes from a foreign build system's files (Gradle compatibility mode). */
+    /** True when this project's model comes from a foreign build system's files (compatibility mode). */
     fun isCompatibilityMode(): Boolean = projectSync.isExternal()
+
+    /**
+     * The build system a compatibility-mode project is read from, as its importer names it ("Gradle", "Amper",
+     * or a plugin's). A project only the marker still claims (its importer is gone) was a Gradle import.
+     */
+    fun compatibilityBuildSystemName(): String = projectSync.importer()?.displayName ?: "Gradle"
+
+    /**
+     * True when [convertToNative] can make this project native. Only a Gradle import: converting moves the
+     * Gradle build files aside, and for another build system there is nothing to move, so its importer would
+     * keep claiming the folder and put the project straight back in compatibility mode.
+     */
+    fun canConvertToNative(): Boolean {
+        val importer = projectSync.importer()
+        return if (importer != null) importer.id == BuildSystemId.GRADLE_COMPAT
+        else projectSync.marker()?.importerId == BuildSystemId.GRADLE_COMPAT.value
+    }
 
     /** The notes recorded at import/sync time (what the importer couldn't fully extract). */
     fun compatibilityNotes(): List<String> = projectSync.marker()?.notes ?: emptyList()
@@ -2194,6 +2346,31 @@ class IdeServices private constructor(
      * declare. Model + persistence only; the caller re-resolves dependencies and re-indexes afterwards.
      */
     internal suspend fun syncFromBuildFiles(): ProjectSyncOutcome = projectSync.sync(SyncReason.MANUAL)
+
+    /**
+     * True when this project's importer syncs before builds ([dev.ide.model.sync.ProjectImporter.syncBeforeBuild]),
+     * so a build should go through [syncBeforeBuildIfNeeded] first. Asks the importers to detect the folder,
+     * which stats a few files; whether a sync is actually due is [syncBeforeBuildIfNeeded]'s, off the main thread.
+     */
+    fun syncsBeforeBuild(): Boolean = runCatching { projectSync.importer()?.syncBeforeBuild == true }.getOrDefault(false)
+
+    /**
+     * Sync the project before a build when its importer asks for that and is out of date
+     * ([dev.ide.model.sync.ProjectImporter.syncBeforeBuild]), then re-resolve dependencies and re-index when the
+     * model changed, as a manual Sync does, so the build sees new modules with their libraries in place.
+     * Returns the sync's outcome, or null when no sync was due. Must run in the IDE's process: the `:build`
+     * daemon reads the model from disk and would not see a sync of its own copy.
+     */
+    internal suspend fun syncBeforeBuildIfNeeded(): ProjectSyncOutcome? {
+        val importer = projectSync.importerToSyncBeforeBuild() ?: return null
+        val outcome = projectSync.sync(SyncReason.BUILD_FILE_CHANGED)
+        if (outcome.ok && outcome.modelChanged) {
+            dependencies.retryDependencyResolution()
+            reindex()
+        }
+        if (!outcome.ok) Log.logger("ide.sync").warn("sync before build (${importer.displayName}) failed: ${outcome.message}")
+        return outcome
+    }
 
     /**
      * The target this compatibility-mode project's Kotlin Multiplatform modules are imported for, or null
@@ -2244,14 +2421,43 @@ class IdeServices private constructor(
     /** Restore a converted project's Gradle build files and re-enter compatibility mode. */
     internal fun revertToGradle(): GradleImport.ConvertOutcome = GradleImport.revertToGradle(workspaceRoot)
 
-    fun sourceRoots(module: Module): List<Path> = module.sourceSets.flatMap { it.contentRoots }
-        .filter { ContentRole.SOURCE in it.roles || ContentRole.GENERATED in it.roles }
-        .map { Paths.get(it.dir.path) }
+    @Volatile private var excludedDirsMemo: Pair<Int, Set<Path>>? = null
+
+    /**
+     * The directories that hold derived output and are not project content, absolute and normalized: every
+     * content root a module declares with [ContentRole.EXCLUDED] (`bin/`, `obj/`), and each module's own
+     * `build/` directory. They only matter where one sits inside a source root, which happens when a root is
+     * the module's own directory: a sweep then skips them ([contentFilesUnder]) and the tree draws them as output.
+     */
+    fun excludedDirs(): Set<Path> {
+        val generation = store.generation
+        excludedDirsMemo?.let { if (it.first == generation) return it.second }
+        val out = modules().flatMapTo(HashSet()) { it.derivedOutputDirs() }
+        excludedDirsMemo = generation to out
+        return out
+    }
+
+    /** Every file under [root] that is project content: the walk skips [excludedDirs]. */
+    fun contentFilesUnder(root: Path): List<Path> = dev.ide.model.contentFilesUnder(root, excludedDirs())
+
+    fun sourceRoots(module: Module): List<Path> {
+        // [moduleForFile] asks for every module's roots on each call, and the editor asks that per pass and per
+        // lookup; resolving each content root re-normalized its path every time (~7 MB per 30 s of typing on a
+        // device profile). Kept per module for the model revision it was read at, so a new root shows at once.
+        val generation = store.generation
+        sourceRootsMemo[module.id]?.let { if (it.generation == generation) return it.roots }
+        val roots = module.sourceSets.flatMap { it.contentRoots }
+            .filter { ContentRole.SOURCE in it.roles || ContentRole.GENERATED in it.roles }
+            .map { Paths.get(it.dir.path) }
+        sourceRootsMemo[module.id] = CachedRoots(generation, roots)
+        return roots
+    }
+
 
     /** Content roots to surface in the project tree — code, resources, and assets (so `res/` is editable). */
     fun treeRoots(module: Module): List<Path> {
         return module.sourceSets.flatMap { it.contentRoots }
-            .filter { cr -> cr.roles.any { it in TREE_ROOT_ROLES } }.map { Paths.get(it.dir.path) }
+            .filter { cr -> cr.roles.any(::surfacedInTree) }.map { Paths.get(it.dir.path) }
     }
 
     /**
@@ -2259,9 +2465,32 @@ class IdeServices private constructor(
      * so the tree can pick a distinct icon (Java sources vs `res/` vs `assets/`) and know which roots are
      * package contexts (compactable + new-class targets).
      */
-    fun treeRootsDetailed(module: Module): List<TreeRootInfo> = module.sourceSets.flatMap { ss ->
-        ss.contentRoots.filter { cr -> cr.roles.any { it in TREE_ROOT_ROLES } }
-            .map { TreeRootInfo(Paths.get(it.dir.path), ss.name, it.roles) }
+    fun treeRootsDetailed(module: Module): List<TreeRootInfo> {
+        val declared = module.sourceSets.flatMap { ss ->
+            ss.contentRoots.filter { cr -> cr.roles.any(::shownInTree) }
+                .map { TreeRootInfo(Paths.get(it.dir.path), ss.name, it.roles) }
+        }
+        return declared + conventionJniLibRoots(module, declared)
+    }
+
+    /**
+     * `src/<set>/jniLibs` folders an Android module never declared. A project made before 3.3 has no `jniLibs`
+     * root in its model (the default source sets are only written when a module is added), yet the build
+     * packages the folder by convention (`AndroidBuildSystem.jniLibRoots`), as AGP does. Showing it here keeps
+     * the tree in step with the build: without it the folder was reachable only from the All Files view.
+     * Android-ness is read from the model (a module with an Android `res` root), since ide-core does not
+     * depend on the Android support module.
+     */
+    private fun conventionJniLibRoots(module: Module, declared: List<TreeRootInfo>): List<TreeRootInfo> {
+        val android = module.sourceSets.any { ss -> ss.contentRoots.any { ContentRole.ANDROID_RES in it.roles } }
+        if (!android) return emptyList()
+        val moduleDir = moduleRoot(module) ?: return emptyList()
+        val known = declared.mapTo(HashSet()) { it.path.toAbsolutePath().normalize() }
+        return module.sourceSets.map { it.name }.distinct().mapNotNull { set ->
+            val dir = moduleDir.resolve("src").resolve(set).resolve("jniLibs").toAbsolutePath().normalize()
+            if (dir in known || !Files.isDirectory(dir)) null
+            else TreeRootInfo(dir, set, setOf(ContentRole.JNI_LIBS))
+        }
     }
 
     /**
@@ -2306,10 +2535,14 @@ class IdeServices private constructor(
         .filter { ContentRole.AIDL in it.roles }
         .map { Paths.get(it.dir.path) }
 
-    /** The module that owns [file] (its source root is a prefix), or null if outside the project. */
+    /**
+     * The module that owns [file] (its source root is a prefix), or null if outside the project. A file a
+     * language server serves is also owned outside the source roots: see [moduleForLanguageServerFile].
+     */
     fun moduleForFile(file: Path): Module? {
         val target = file.toAbsolutePath().normalize()
         return modules().firstOrNull { module -> sourceRoots(module).any { target.startsWith(it) } }
+            ?: moduleForLanguageServerFile(target)
     }
 
     /** Transitive subtypes of [superFqn] from the workspace subtype index (binary + Java/Kotlin source), for
@@ -2380,6 +2613,20 @@ class IdeServices private constructor(
      * a desktop JDK) and as a warning on the device, whose build compiles against `android.jar`'s `java.*`.
      */
     private fun apiLevelContext(id: ModuleId): ApiLevelContext? {
+        // The checks ask once per call they look at, so a pass asks hundreds of times. Rebuilding meant walking
+        // the workspace for the module and mapping (and normalizing) every boot-classpath path each time, so
+        // keep the answer for the model revision it was read at, re-reading at most every couple of seconds
+        // (a platform installed under the same model revision still turns up).
+        val now = System.nanoTime()
+        val generation = store.generation
+        apiLevelContexts[id]?.let { c -> if (c.generation == generation && now - c.at < PERMISSION_CONTEXT_TTL_NANOS) return c.value }
+        val value = readApiLevelContext(id)
+        apiLevelContexts[id] = CachedApiLevelContext(generation, now, value)
+        return value
+    }
+
+
+    private fun readApiLevelContext(id: ModuleId): ApiLevelContext? {
         val module = store.workspace.projects.firstNotNullOfOrNull { p -> p.modules.firstOrNull { it.id == id } }
             ?: return null
         val facet = module.facets.get(AndroidFacet.KEY)
@@ -2390,8 +2637,11 @@ class IdeServices private constructor(
         }
         val platformJar = SdkResolution.sdkFor(store.workspace, module)?.bootClasspath?.firstOrNull()?.let { Paths.get(it.path) }
         val levels = AndroidApiDatabase.forPlatform(platformJar) ?: return null
-        return ApiLevelContext.android(facet.minSdk, levels)
+        return ApiLevelContext.android(facet.minSdk, levels, jdkApiReference)
     }
+
+    /** The JDK's API table for an Android module's context (one instance, so equal contexts stay equal). */
+    private val jdkApiReference: () -> dev.ide.lang.resolve.PlatformApiLevels? = { JdkApiLevels.bundled() }
 
     /** The last [permissionContext] per module and when it was read, so a pass's many calls share one read. */
     private val permissionContexts = ConcurrentHashMap<ModuleId, Pair<Long, PermissionContext?>>()
@@ -2405,6 +2655,17 @@ class IdeServices private constructor(
      * own, its Android library modules', and every AAR's on its classpath (a library may declare the permission
      * its API needs). Re-read at most every couple of seconds, since the check asks once per call it looks at.
      */
+    /** The module [id]'s explicit API mode as its Kotlin facet holds it now (`kotlin { explicitApi() }`). */
+    private fun explicitApiMode(id: ModuleId): KotlinExplicitApiMode {
+        val module = store.workspace.projects.asSequence().flatMap { it.modules.asSequence() }.firstOrNull { it.id == id }
+            ?: return KotlinExplicitApiMode.DISABLED
+        return when (module.facets.get(KotlinFacet.KEY)?.explicitApi) {
+            "strict" -> KotlinExplicitApiMode.STRICT
+            "warning" -> KotlinExplicitApiMode.WARNING
+            else -> KotlinExplicitApiMode.DISABLED
+        }
+    }
+
     private fun permissionContext(id: ModuleId): PermissionContext? {
         val now = System.nanoTime()
         permissionContexts[id]?.let { (at, ctx) -> if (now - at < PERMISSION_CONTEXT_TTL_NANOS) return ctx }
@@ -2537,9 +2798,17 @@ class IdeServices private constructor(
                     it.isAndroidModule =
                         module.facets.get(AndroidFacet.KEY) != null || module.type.platform == PlatformKind.ANDROID
                     it.javaSourceLocator = { fqn, member -> javaSourceTarget(module, fqn, member) }
+                    it.javaMemberLocator = { fqn, member, paramTypes -> javaSourceTarget(module, fqn, member, paramTypes) }
                     it.apiContext = { apiLevelContext(module.id) }
                     it.permissionContext = { permissionContext(module.id) }
-                    it.extensionCacheDir = store.rootPath.resolve(".platform/caches/kotlin-ext")
+                    it.explicitApiMode = { explicitApiMode(module.id) }
+                    // Shared across projects, like the library index segments: an entry is one jar's scan, keyed
+                    // by the jar's name, size and mtime and independent of the project, so every project that
+                    // depends on a jar reuses the one scan instead of decoding it again into its own folder.
+                    // With no shared root (the iOS embedded engine, a headless build) it stays in the project's own
+                    // `.platform/caches`, out of the user's source tree.
+                    it.extensionCacheDir = sharedCachesRoot?.resolve("caches")?.resolve("kotlin-ext")
+                        ?: store.rootPath.resolve(".platform/caches/kotlin-ext")
                     // Lowered Compose-preview declarations persist across launches, so the first preview after
                     // a reopen decodes instead of re-running overload resolution over the reachable closure.
                     // Per-module subdir: two modules can see the same dependency source file with different
@@ -2569,7 +2838,11 @@ class IdeServices private constructor(
                     // `serializer()`): the contributed providers, or the built-ins when nothing is registered.
                     it.syntheticMemberProviders = {
                         platform.extensions.extensions(dev.ide.lang.kotlin.symbols.KOTLIN_SYNTHETIC_MEMBER_EP)
-                            .ifEmpty { dev.ide.lang.kotlin.symbols.BUILTIN_KOTLIN_SYNTHETIC_MEMBER_PROVIDERS }
+                            .ifEmpty { dev.ide.lang.kotlin.symbols.BUILTIN_KOTLIN_SYNTHETIC_MEMBER_PROVIDERS } +
+                            // An installed plugin's providers arrive on the published point, adapted. Read per
+                            // call (it is a lambda), so they follow the plugin set as it loads.
+                            platform.extensions.extensions(dev.ide.lang.KOTLIN_GENERATED_MEMBER_EP)
+                                .map { p -> dev.ide.lang.kotlin.symbols.PublishedGeneratedMembers(p) }
                     }
                 }
 
@@ -2636,7 +2909,9 @@ class IdeServices private constructor(
         // The preview caches' fingerprints track res/source FILES but not the dependency classpath, which
         // changes here (deps/SDK/facet/language-level edits) — so drop them to force a rebuild.
         repoCache.clear()
+        resDiskFingerprints.clear() // the res dir set itself can change with the dependencies
         customViewCache.clear()
+        runtimeLibsCache.clear()
         // A dependency/facet change can add or drop library View subclasses (and the seed hierarchy), so the
         // source-view snapshot must recompute on next use, not just on a source save.
         bumpSourceIndexGeneration()
@@ -2649,6 +2924,24 @@ class IdeServices private constructor(
      */
     fun moduleForEditableFile(file: Path): Module? =
         moduleForFile(file) ?: moduleForResourceFile(file) ?: moduleForAidlFile(file) ?: moduleForManifestFile(file)
+
+    /**
+     * The module a file served by a language server is analysed under when no source root holds it: the
+     * deepest module whose directory contains it, else the project's first module. A Dart package or a Python
+     * script sits in no Java-shaped source root, and every editor pass is gated on a module, so without this
+     * the server was asked (the off-engine prefetch is not gated) while the editor showed nothing. The module
+     * only selects the analyzer; a language server's analyzer ignores it. Only for a language whose backend
+     * IS the server, so a Java or Kotlin file outside the source roots stays unanalysed as before.
+     */
+    private fun moduleForLanguageServerFile(file: Path): Module? {
+        if (languageServerFor(file)?.servesBackend != true) return null
+        val target = file.toAbsolutePath().normalize()
+        if (!target.startsWith(workspaceRoot.toAbsolutePath().normalize())) return null
+        val all = modules()
+        return all.filter { target.startsWith(Paths.get(it.dir.path).toAbsolutePath().normalize()) }
+            .maxByOrNull { it.dir.path.length }
+            ?: all.firstOrNull()
+    }
 
     /** The module whose [AndroidFacet] manifest path is [file], or null. */
     private fun moduleForManifestFile(file: Path): Module? {
@@ -2844,6 +3137,7 @@ class IdeServices private constructor(
      * file gets `androidTest:` marks, where instrumented tests can run (the desktop, over adb).
      */
     private fun testGutterMarks(file: Path, text: String): List<dev.ide.plugin.editor.GutterMark> {
+        pluginTestGutterMarks(file, text).takeIf { it.isNotEmpty() }?.let { return it }
         val name = file.fileName?.toString() ?: return emptyList()
         if (!name.endsWith(".kt") && !name.endsWith(".java")) return emptyList()
         val target = file.toAbsolutePath().normalize()
@@ -2873,6 +3167,34 @@ class IdeServices private constructor(
                 actionId = TestOutput.GUTTER_ACTION_PREFIX + taskId,
                 order = 100,
             )
+        }
+    }
+
+    /**
+     * Run marks for a plugin language's tests ([dev.ide.build.TEST_PROVIDER_EP]): the providers for [file]'s
+     * language name the tests in its live buffer, and each mark starts `<provider>:<module>:<target>`.
+     */
+    private fun pluginTestGutterMarks(file: Path, text: String): List<dev.ide.plugin.editor.GutterMark> {
+        val language = languageFor(file)
+        val providers = build.testProviders().filter { language in it.languages }
+        if (providers.isEmpty()) return emptyList()
+        val module = moduleForFile(file) ?: return emptyList()
+        val lineStarts = ArrayList<Int>().apply { add(0); text.forEachIndexed { i, c -> if (c == '\n') add(i + 1) } }
+        return providers.flatMap { provider ->
+            runCatching { provider.tests(module, file.toString(), text) }
+                .onFailure { navigationLog.warn("test provider '${provider.id}' failed on $file", it) }
+                .getOrDefault(emptyList())
+                .map { t ->
+                    val line = lineStarts.binarySearch(t.offset.coerceIn(0, text.length)).let { if (it >= 0) it else -it - 2 }
+                    dev.ide.plugin.editor.GutterMark(
+                        line = line,
+                        iconId = "run",
+                        tint = dev.ide.plugin.editor.DecorationTint.Success,
+                        tooltip = if (t.group) "Run all tests in ${t.name}" else "Run ${t.name}",
+                        actionId = TestOutput.GUTTER_ACTION_PREFIX + "${provider.id}:${module.name}:${t.target}",
+                        order = 100,
+                    )
+                }
         }
     }
 
@@ -3105,6 +3427,11 @@ class IdeServices private constructor(
         offset: Int,
         kind: dev.ide.lang.kotlin.NavKind,
     ): List<dev.ide.lang.kotlin.NavTarget> {
+        if (kind == dev.ide.lang.kotlin.NavKind.USAGES) {
+            val usages = runCatching { refactor.usages(file, text, offset) }
+                .onFailure { navigationLog.warn("find usages failed in $file", it) }.getOrNull().orEmpty()
+            if (usages.isNotEmpty()) return usages.map { (path, range) -> usageNavTarget(path, range.start) }
+        }
         val targets = kotlinEditor.navigationTargets(file, text, offset, kind)
         if (targets.isNotEmpty()) return targets
         val java = javaNavKind(kind)?.let { k ->
@@ -3112,8 +3439,13 @@ class IdeServices private constructor(
         }.orEmpty()
         if (java.isNotEmpty()) return java
         val android = androidEditor.navigation.targets(file, text, offset, kind)
-        if (android.isNotEmpty() || kind != dev.ide.lang.kotlin.NavKind.DECLARATION) return android
-        return resourceDeclaration(file, text, offset) ?: pluginDeclarations(file, text, offset)
+        if (android.isNotEmpty()) return android
+        return when (kind) {
+            dev.ide.lang.kotlin.NavKind.DECLARATION -> resourceDeclaration(file, text, offset) ?: pluginDeclarations(file, text, offset)
+            dev.ide.lang.kotlin.NavKind.IMPLEMENTATION -> pluginNavigation(file, text, offset, dev.ide.analysis.NavigationKind.IMPLEMENTATION)
+            dev.ide.lang.kotlin.NavKind.TYPE_DECLARATION -> pluginNavigation(file, text, offset, dev.ide.analysis.NavigationKind.TYPE_DECLARATION)
+            else -> android
+        }
     }
 
     /**
@@ -3145,6 +3477,12 @@ class IdeServices private constructor(
             val i = opts.indexOfFirst { it.first == dev.ide.lang.kotlin.NavKind.DECLARATION }
             if (i < 0) opts.add(dev.ide.lang.kotlin.NavKind.DECLARATION to contributed)
             else opts[i] = opts[i].first to (opts[i].second + contributed).distinctBy { it.file.path to it.offset }
+        }
+        // Implementation and type declaration for a plugin's language, where no built-in answered.
+        for ((navKind, pluginKind) in PLUGIN_NAV_KINDS) {
+            if (opts.any { it.first == navKind }) continue
+            val targets = pluginNavigation(file, text, offset, pluginKind)
+            if (targets.isNotEmpty()) opts.add(navKind to targets)
         }
         return opts.sortedBy { it.first.ordinal }
     }
@@ -3192,6 +3530,17 @@ class IdeServices private constructor(
 
     private val navigationLog by lazy { Log.logger("ide.navigation") }
 
+    /** A Find Usages row: `File.kt:line  the line's code`, landing on [offset] in [path]. */
+    private fun usageNavTarget(path: Path, offset: Int): dev.ide.lang.kotlin.NavTarget {
+        val text = openDocuments[path.toAbsolutePath().normalize()] ?: runCatching { path.readText() }.getOrNull().orEmpty()
+        val at = offset.coerceIn(0, text.length)
+        val line = text.substring(0, at).count { it == '\n' } + 1
+        val lineStart = text.lastIndexOf('\n', at - 1) + 1
+        val lineEnd = text.indexOf('\n', at).let { if (it < 0) text.length else it }
+        val snippet = text.substring(lineStart, lineEnd).trim().let { if (it.length > 70) it.take(67) + "..." else it }
+        return dev.ide.lang.kotlin.NavTarget(store.vfs.fileFor(path), at, "${path.fileName}:$line  $snippet", "usage")
+    }
+
     /** The Java analyzer of [file]'s module, for a `.java` file in one. */
     private fun javaAnalyzerFor(file: Path): dev.ide.lang.java.JavaSourceAnalyzer? {
         if (!file.toString().endsWith(".java")) return null
@@ -3232,7 +3581,7 @@ class IdeServices private constructor(
             )
             is dev.ide.lang.java.navigate.JavaNavLocation.Generated ->
                 openJavaBufferDeclaring(loc.topLevelFqn)?.let { it to loc.offset }
-                    ?: kotlinLightClassLocation(loc.classFqn, loc.member)
+                    ?: kotlinLightClassLocation(loc.classFqn, loc.member, loc.paramCount, loc.paramTypes)
                     ?: return@mapNotNull null
         }
         dev.ide.lang.kotlin.NavTarget(store.vfs.fileFor(path), offset, t.label, t.kind)
@@ -3240,10 +3589,39 @@ class IdeServices private constructor(
 
     /** A Kotlin file's go-to into the project's Java source: the class [fqn] or its [member], resolved by the
      *  Java analyzer of [module]. */
-    private fun javaSourceTarget(module: Module, fqn: String, member: String?): dev.ide.lang.kotlin.NavTarget? {
+    private fun javaSourceTarget(
+        module: Module, fqn: String, member: String?, paramTypes: List<String>? = null,
+    ): dev.ide.lang.kotlin.NavTarget? {
         val java = analyzerFor(module) as? dev.ide.lang.java.JavaSourceAnalyzer ?: return null
-        val target = runCatching { java.declarationOf(fqn, member) }.getOrNull() ?: return null
+        val target = runCatching { java.declarationOf(fqn, member, paramTypes) }.getOrNull() ?: return null
         return javaNavTargets(null, listOf(target)).firstOrNull()
+    }
+
+    /**
+     * Where the symbol a reference at [offset] in Java [file] resolves to is declared (file, name offset), through
+     * Java's go-to-declaration: a Java declaration, or a Kotlin one reached through its light class. Null when it
+     * resolves to nothing or to a library.
+     */
+    /** [javaDeclarationAt] for several [offsets] in [file], over one parse of [text]. */
+    internal fun javaDeclarationsAt(file: Path, text: String, offsets: List<Int>): List<Pair<Path, Int>?> {
+        if (offsets.isEmpty()) return emptyList()
+        val java = javaAnalyzerFor(file) ?: return offsets.map { null }
+        val all = runCatching {
+            java.navigationTargetsAt(store.vfs.fileFor(file), text, offsets, dev.ide.lang.java.navigate.JavaNavKind.DECLARATION)
+        }.getOrNull() ?: return offsets.map { null }
+        return all.map { raw ->
+            javaNavTargets(file, raw).firstOrNull { it.kind != "library" }
+                ?.let { t -> Paths.get(t.file.path).toAbsolutePath().normalize() to t.offset }
+        }
+    }
+
+    internal fun javaDeclarationAt(file: Path, text: String, offset: Int): Pair<Path, Int>? {
+        val java = javaAnalyzerFor(file) ?: return null
+        val raw = runCatching {
+            java.navigationTargets(store.vfs.fileFor(file), text, offset, dev.ide.lang.java.navigate.JavaNavKind.DECLARATION)
+        }.getOrNull() ?: return null
+        val t = javaNavTargets(file, raw).firstOrNull { it.kind != "library" } ?: return null
+        return Paths.get(t.file.path).toAbsolutePath().normalize() to t.offset
     }
 
     /** The open `.java` buffer whose top-level class is [fqn]. */
@@ -3251,14 +3629,26 @@ class IdeServices private constructor(
         javaOverlayEntries.entries.firstOrNull { (path, e) -> e.fqcn == fqn && openDocuments.containsKey(path) }?.key
 
     /** Where the Kotlin declaration rendered as light class [classFqn]'s [member] is. */
-    private fun kotlinLightClassLocation(classFqn: String, member: String?): Pair<Path, Int>? {
+    private fun kotlinLightClassLocation(
+        classFqn: String, member: String?, paramCount: Int? = null, paramTypes: List<String>? = null,
+    ): Pair<Path, Int>? {
         val path = Paths.get(kotlinLightClasses.fileDeclaring(classFqn) ?: return null)
         val text = openDocuments[path] ?: runCatching { path.readText() }.getOrNull() ?: return null
+        // Keyed on the text itself (its hash and length) as well as the member, so an edit is never answered
+        // from before it. A Java sweep (Find Usages, Rename) lands here once per reference to the same Kotlin
+        // declaration, and each answer was a fresh parse of the declaring file.
+        val key = "$path|${text.length}|${text.hashCode()}|$classFqn|$member|$paramCount|$paramTypes"
+        lightClassOffsets[key]?.let { return path to it }
         val offset = runCatching {
-            dev.ide.lang.kotlin.synthetic.LightClassDeclarations.offsetOf(path.fileName.toString(), text, classFqn, member)
+            dev.ide.lang.kotlin.synthetic.LightClassDeclarations.offsetOf(path.fileName.toString(), text, classFqn, member, paramCount, paramTypes)
         }.getOrDefault(0)
+        if (lightClassOffsets.size > LIGHT_CLASS_OFFSET_MEMO_MAX) lightClassOffsets.clear()
+        lightClassOffsets[key] = offset
         return path to offset
     }
+
+    /** Where a light-class member's Kotlin declaration is, by file text and member; see [kotlinLightClassLocation]. */
+    private val lightClassOffsets = ConcurrentHashMap<String, Int>()
 
     /**
      * The go-to-declaration targets plugins contribute for [offset] in [file] ([text] = live buffer), through
@@ -3271,15 +3661,41 @@ class IdeServices private constructor(
         val providers = platform.extensions.extensions(dev.ide.analysis.DECLARATION_PROVIDER_EP)
             .filter { it.languages.isEmpty() || language in it.languages }
         if (providers.isEmpty()) return emptyList()
-        if (moduleForEditableFile(file) != null) updateDocument(file, text)
-        val target = runCatching {
-            runSync { analysisEnvironment.targetFor(store.vfs.fileFor(file), needsBindings = false) }
-        }.getOrNull() ?: return emptyList()
+        val target = pluginTarget(file, text) ?: return emptyList()
         return providers.flatMap { provider ->
             runCatching { runSync { provider.declarations(target, offset) } }
                 .onFailure { navigationLog.warn("declaration provider '${provider.id}' failed on $file", it) }
                 .getOrDefault(emptyList())
         }.map { dev.ide.lang.kotlin.NavTarget(store.vfs.fileFor(Paths.get(it.path)), it.offset, it.label, "declaration") }
+    }
+
+    /**
+     * The analysis target for [file]'s live buffer [text], as the plugin providers (declarations, navigation,
+     * usages, rename) are handed it: the same target diagnostics get. Null when the file cannot be analysed.
+     */
+    internal fun pluginTarget(file: Path, text: String): dev.ide.analysis.AnalysisTarget? {
+        if (moduleForEditableFile(file) != null) updateDocument(file, text)
+        return runCatching {
+            runSync { analysisEnvironment.targetFor(store.vfs.fileFor(file), needsBindings = false) }
+        }.getOrNull()
+    }
+
+    /** Go to Implementation / Type Declaration targets the [dev.ide.analysis.NAVIGATION_PROVIDER_EP] plugins give. */
+    private fun pluginNavigation(
+        file: Path, text: String, offset: Int, kind: dev.ide.analysis.NavigationKind,
+    ): List<dev.ide.lang.kotlin.NavTarget> {
+        val language = languageFor(file)
+        val providers = platform.extensions.extensions(dev.ide.analysis.NAVIGATION_PROVIDER_EP)
+            .filter { it.languages.isEmpty() || language in it.languages }
+        if (providers.isEmpty()) return emptyList()
+        val target = pluginTarget(file, text) ?: return emptyList()
+        val label = if (kind == dev.ide.analysis.NavigationKind.IMPLEMENTATION) "implementation" else "type"
+        return providers.flatMap { provider ->
+            runCatching { runSync { provider.targets(target, offset, kind) } }
+                .onFailure { navigationLog.warn("navigation provider '${provider.id}' failed on $file", it) }
+                .getOrDefault(emptyList())
+        }.distinctBy { it.path to it.offset }
+            .map { dev.ide.lang.kotlin.NavTarget(store.vfs.fileFor(Paths.get(it.path)), it.offset, it.label, label) }
     }
 
     /** A single-element DECLARATION target list for the Android resource reference under [offset], or null. */
@@ -3325,8 +3741,8 @@ class IdeServices private constructor(
      *  [dev.ide.core.services.ComposePreviewService.lowerComposePreview]). The on-device render host calls
      *  this, then composes [LoweredComposePreview] via the interpreter. */
     fun lowerComposePreview(
-        file: Path, text: String, functionName: String, arity: Int = 0,
-    ): LoweredComposePreview? = composePreview.lowerComposePreview(file, text, functionName, arity)
+        file: Path, text: String, functionName: String, arity: Int = 0, knownClean: Boolean = false,
+    ): LoweredComposePreview? = composePreview.lowerComposePreview(file, text, functionName, arity, knownClean)
 
     /** [text] patched into the last lowering of this preview when the edit only changed one literal, else null
      *  (see [dev.ide.core.services.ComposePreviewService.liveLiteralPreview]). Needs no engine lane. */
@@ -3505,6 +3921,10 @@ class IdeServices private constructor(
     fun findReferences(file: Path, text: String, offset: Int): List<Pair<Path, dev.ide.lang.dom.TextRange>> =
         refactor.findReferences(file, text, offset)
 
+    /** Highlight-usages-at-caret in [file]'s own buffer; null where only the editor's textual scan applies. */
+    fun usageHighlights(file: Path, text: String, offset: Int): List<dev.ide.lang.highlight.UsageHighlight>? =
+        refactor.usageHighlights(file, text, offset)
+
     // ---- file & package operations (delete / rename / move / copy), for files AND directories/packages ----
 
     /** Absolute-normalized form, matching how [openDocuments] is keyed. */
@@ -3575,6 +3995,22 @@ class IdeServices private constructor(
      * quick-fix. Touches disk and the live overlay together; callers do the reindex.
      */
     private fun fixPackagesAfterRelocation(dest: Path, updateReferences: Boolean) {
+        val typeRenames = LinkedHashMap<String, String>() // old FQN → new FQN, for the import sweep
+        val movedKeys = HashSet<Path>()
+        relocatePackages(dest, updateReferences, typeRenames, movedKeys)
+        if (updateReferences && typeRenames.isNotEmpty()) updateImportsForMovedTypes(
+            typeRenames, movedKeys
+        )
+    }
+
+    /**
+     * The per-item half of [fixPackagesAfterRelocation]: rewrite the `package` line of each source at or under
+     * [dest], adding to [typeRenames] (old FQN → new FQN, when [updateReferences]) and [movedKeys] (the rewritten
+     * files) so a batch of items runs one import sweep at the end instead of one per item.
+     */
+    private fun relocatePackages(
+        dest: Path, updateReferences: Boolean, typeRenames: MutableMap<String, String>, movedKeys: MutableSet<Path>,
+    ) {
         val movedFiles = when {
             Files.isDirectory(dest) -> runCatching {
                 Files.walk(dest).use { s ->
@@ -3585,8 +4021,6 @@ class IdeServices private constructor(
             isRelocatableSource(dest) -> listOf(dest)
             else -> return
         }
-        val typeRenames = LinkedHashMap<String, String>() // old FQN → new FQN, for the import sweep
-        val movedKeys = HashSet<Path>()
         for (f in movedFiles) {
             val parent = f.parent ?: continue
             val newPkg =
@@ -3605,9 +4039,6 @@ class IdeServices private constructor(
                 typeRenames[oldFqn] = newFqn
             }
         }
-        if (updateReferences && typeRenames.isNotEmpty()) updateImportsForMovedTypes(
-            typeRenames, movedKeys
-        )
     }
 
     /** A moved file whose `package` line tracks its directory: Java and Kotlin sources (not `.kts` scripts). */
@@ -3778,6 +4209,193 @@ class IdeServices private constructor(
         }.getOrNull()
     }
 
+    // ---- batch file operations with undo (the file tree's multi-select, clipboard and drag and drop) ----
+
+    private val fileOps by lazy { FileOpJournal(store.rootPath.resolve(".platform").resolve("trash")) }
+
+    /** [paths] normalized, without any that sit inside another of them (moving the folder carries them along). */
+    private fun outermost(paths: List<Path>): List<Path> {
+        val all = paths.map { normPath(it) }.distinct()
+        return all.filter { p -> all.none { q -> q != p && p.startsWith(q) } }
+    }
+
+    /** Put [target] aside in [token]'s trash; the trashed path, or null when it could not be moved there. */
+    private fun moveToTrash(target: Path, token: String): Path? = runCatching {
+        val dest = fileOps.trashSlot(token).resolve(target.fileName.toString())
+        Files.move(target, dest)
+        dest
+    }.getOrNull()
+
+    /**
+     * Move ([move]) or copy every item into [destDir], as one operation: one import sweep for the moved sources,
+     * one batch of workspace events (so one reindex), and one undo token for the lot.
+     *
+     * An item inside another item is carried along by it rather than transferred twice. A move into the folder an
+     * item is already in is skipped. When the item's name is taken in [destDir], its [ConflictChoice] decides: Skip
+     * leaves it, Replace puts the existing item in the trash first, Keep both lands it under [keepBothName]. A Java
+     * source that lands under a new name has its own top-level type renamed to match, and every moved or copied
+     * source gets the `package` line of where it landed (a move also repoints the project's imports of it).
+     */
+    fun transferPaths(move: Boolean, items: List<Pair<Path, ConflictChoice>>, destDir: Path): TransferOutcome {
+        val dir = normPath(destDir)
+        val done = LinkedHashMap<Path, Path>()
+        val skipped = ArrayList<Path>()
+        val failed = LinkedHashMap<Path, String>()
+        if (!Files.isDirectory(dir)) {
+            items.forEach { failed[normPath(it.first)] = "'${dir.fileName}' is not a folder." }
+            return TransferOutcome(done, skipped, failed, null)
+        }
+        val choiceOf = items.associate { normPath(it.first) to it.second }
+        val token = fileOps.newToken()
+        val steps = ArrayList<FileOpJournal.Step>()
+        val typeRenames = LinkedHashMap<String, String>()
+        val relocated = HashSet<Path>()
+        val created = ArrayList<Path>()
+        val trashed = ArrayList<Path>()
+        for (abs in outermost(items.map { it.first })) {
+            val name = abs.fileName?.toString() ?: continue
+            if (!Files.exists(abs)) { failed[abs] = "'$name' no longer exists."; continue }
+            if (dir.startsWith(abs)) {
+                failed[abs] = if (move) "A folder can't move into itself." else "A folder can't be copied into itself."
+                continue
+            }
+            var dest = dir.resolve(name)
+            if (move && dest == abs) { skipped.add(abs); continue }
+            if (Files.exists(dest)) when (choiceOf[abs] ?: ConflictChoice.Skip) {
+                ConflictChoice.Skip -> { skipped.add(abs); continue }
+                ConflictChoice.KeepBoth ->
+                    dest = dir.resolve(keepBothName(name, Files.isDirectory(abs)) { Files.exists(dir.resolve(it)) })
+                ConflictChoice.Replace -> {
+                    if (dest == abs || abs.startsWith(dest)) { failed[abs] = "'$name' can't replace itself."; continue }
+                    val aside = moveToTrash(dest, token)
+                    if (aside == null) { failed[abs] = "Could not put the existing '$name' aside."; continue }
+                    steps += FileOpJournal.Step.Trashed(dest, aside)
+                    trashed.add(dest)
+                }
+            }
+            runCatching {
+                if (move) {
+                    Files.move(abs, dest)
+                    rekeyOverlays(abs, dest)
+                    steps += FileOpJournal.Step.Moved(abs, dest)
+                } else {
+                    if (Files.isDirectory(abs)) abs.toFile().copyRecursively(dest.toFile(), overwrite = false)
+                    else Files.copy(abs, dest)
+                    steps += FileOpJournal.Step.Created(dest)
+                }
+                if (dest.fileName.toString() != name) renameJavaTypeToFileName(dest, name)
+                relocatePackages(dest, updateReferences = move, typeRenames, relocated)
+                if (!move) created += filesUnder(dest)
+                done[abs] = dest
+            }.onFailure { failed[abs] = "Could not ${if (move) "move" else "copy"} '$name': ${it.message}" }
+        }
+        if (move && typeRenames.isNotEmpty()) updateImportsForMovedTypes(typeRenames, relocated)
+        events.filesTransferred(moved = if (move) done else emptyMap(), created = created, deleted = trashed)
+        val undoToken = token.takeIf { steps.isNotEmpty() }
+        fileOps.record(token, steps)
+        return TransferOutcome(done, skipped, failed, undoToken)
+    }
+
+    /**
+     * When a Java file landed as [dest] under a new name (Keep both), rename the top-level type that was named
+     * after its old file name ([oldName]), with the copy's own uses of it, so the file still compiles.
+     */
+    private fun renameJavaTypeToFileName(dest: Path, oldName: String) {
+        if (!oldName.endsWith(".java") || !dest.toString().endsWith(".java")) return
+        val oldType = oldName.removeSuffix(".java")
+        val newType = dest.fileName.toString().removeSuffix(".java")
+        if (!isValidJavaIdentifier(oldType) || !isValidJavaIdentifier(newType)) return
+        val key = normPath(dest)
+        val text = runCatching { dest.readText() }.getOrNull() ?: return
+        if (javaTypeNameOffset(text, oldType) == null) return
+        val updated = Regex("\\b${Regex.escape(oldType)}\\b").replace(text, newType)
+        runCatching { dest.writeText(updated) }.onSuccess { putInStep(key, updated) }
+    }
+
+    /**
+     * Delete every path (an item inside another is carried along), into the trash so the returned token can bring
+     * them back. An item the trash cannot take is deleted for good. One batch of workspace events for the lot.
+     */
+    fun deletePaths(paths: List<Path>): DeleteOutcome {
+        val token = fileOps.newToken()
+        val steps = ArrayList<FileOpJournal.Step>()
+        val deleted = ArrayList<Path>()
+        val failed = LinkedHashMap<Path, String>()
+        for (abs in outermost(paths)) {
+            val name = abs.fileName?.toString() ?: continue
+            if (!Files.exists(abs)) { failed[abs] = "'$name' no longer exists."; continue }
+            val aside = moveToTrash(abs, token)
+            if (aside != null) {
+                steps += FileOpJournal.Step.Trashed(abs, aside)
+                deleted.add(abs)
+                continue
+            }
+            val gone = runCatching {
+                if (Files.isDirectory(abs)) abs.toFile().deleteRecursively() else Files.deleteIfExists(abs)
+            }.getOrDefault(false)
+            if (gone) deleted.add(abs) else failed[abs] = "Could not delete '$name'."
+        }
+        events.filesTransferred(moved = emptyMap(), created = emptyList(), deleted = deleted)
+        val undoToken = token.takeIf { steps.isNotEmpty() }
+        fileOps.record(token, steps)
+        return DeleteOutcome(deleted, failed, undoToken)
+    }
+
+    /**
+     * Reverse the [transferPaths] or [deletePaths] call that returned [token], last step first: moved items go
+     * back (their packages and the project's imports follow), copies are deleted, and trashed items come back. A
+     * step whose place has been taken since is left out and named in the message.
+     */
+    fun undoFileOperation(token: String): UndoOutcome {
+        val steps = fileOps.take(token) ?: return UndoOutcome(false, "That change can no longer be undone.")
+        val moved = LinkedHashMap<Path, Path>()
+        val removed = ArrayList<Path>()
+        val restored = ArrayList<Path>()
+        val created = ArrayList<Path>()
+        val problems = ArrayList<String>()
+        val typeRenames = LinkedHashMap<String, String>()
+        val relocated = HashSet<Path>()
+        for (step in steps.asReversed()) when (step) {
+            is FileOpJournal.Step.Moved -> {
+                val (from, to) = step
+                when {
+                    !Files.exists(to) -> problems += "'${to.fileName}' is gone"
+                    Files.exists(from) -> problems += "something else is at '${from.fileName}'"
+                    else -> runCatching {
+                        from.parent?.let { Files.createDirectories(it) }
+                        Files.move(to, from)
+                        rekeyOverlays(to, from)
+                        relocatePackages(from, updateReferences = true, typeRenames, relocated)
+                        moved[to] = from
+                    }.onFailure { problems += "could not move '${to.fileName}' back" }
+                }
+            }
+            is FileOpJournal.Step.Created -> runCatching {
+                val p = step.path
+                if (Files.isDirectory(p)) p.toFile().deleteRecursively() else Files.deleteIfExists(p)
+                removed.add(p)
+            }.onFailure { problems += "could not remove '${step.path.fileName}'" }
+            is FileOpJournal.Step.Trashed -> {
+                val (original, aside) = step
+                when {
+                    !Files.exists(aside) -> problems += "the deleted '${original.fileName}' is gone"
+                    Files.exists(original) -> problems += "something else is at '${original.fileName}'"
+                    else -> runCatching {
+                        original.parent?.let { Files.createDirectories(it) }
+                        Files.move(aside, original)
+                        restored.add(original)
+                        created += contentFilesUnder(original)
+                    }.onFailure { problems += "could not restore '${original.fileName}'" }
+                }
+            }
+        }
+        if (typeRenames.isNotEmpty()) updateImportsForMovedTypes(typeRenames, relocated)
+        events.filesTransferred(moved = moved, created = created, deleted = removed)
+        fileOps.finish(token)
+        val message = if (problems.isEmpty()) "" else "Not undone: " + problems.joinToString("; ") + "."
+        return UndoOutcome(problems.size < steps.size, message, moved, removed, restored)
+    }
+
     /** [root] itself for a file, or every regular file under it for a directory (for created-file events). */
     private fun filesUnder(root: Path): List<Path> =
         if (Files.isDirectory(root)) {
@@ -3795,26 +4413,25 @@ class IdeServices private constructor(
     private fun projectJavaFiles(): List<Path> {
         val out = ArrayList<Path>()
         for (m in modules()) for (root in sourceRoots(m)) {
-            if (!Files.isDirectory(root)) continue
-            runCatching {
-                Files.walk(root).use { s ->
-                    s.filter { it.toString().endsWith(".java") }.forEach { out.add(it) }
-                }
-            }
+            contentFilesUnder(root).filterTo(out) { it.toString().endsWith(".java") }
         }
         return out
+    }
+
+    /** Every file across the workspace's modules' source roots whose name ends with [suffix]. */
+    private fun projectFilesEndingWith(suffix: String): List<Path> {
+        val out = ArrayList<Path>()
+        for (m in modules()) for (root in sourceRoots(m)) {
+            contentFilesUnder(root).filterTo(out) { it.toString().endsWith(suffix) }
+        }
+        return out.distinct()
     }
 
     /** Every `.java`/`.kt` file across the workspace's modules (for the move-time import sweep). */
     private fun projectSourceFiles(): List<Path> {
         val out = ArrayList<Path>()
         for (m in modules()) for (root in sourceRoots(m)) {
-            if (!Files.isDirectory(root)) continue
-            runCatching {
-                Files.walk(root).use { s ->
-                    s.filter { isRelocatableSource(it) }.forEach { out.add(it) }
-                }
-            }
+            contentFilesUnder(root).filterTo(out) { isRelocatableSource(it) }
         }
         return out
     }
@@ -3958,18 +4575,27 @@ class IdeServices private constructor(
         // repository is a fallback so a resource added/edited in an OPEN res buffer (not yet saved/indexed) is
         // seen live — otherwise `@string/justAdded` in a layout would be flagged unresolved until the next save.
         // The fallback only ADDS resolutions (never flags more), so it can't introduce a false positive.
+        // The repository is also what sees a NON-XML file resource: the index reads only `res/**.xml`, so a
+        // `drawable/ic_launcher.png` or a WebP mipmap is in the repository alone. Its module therefore has to be
+        // found for every file the check runs in, the manifest included (outside `res/`): looking it up as a
+        // resource file only left `android:icon="@drawable/ic_launcher"` flagged although the PNG was there.
         override fun typeHasAny(file: VirtualFile, rClass: String): Boolean {
             val type = ResourceType.byRClass(rClass) ?: return false
             if (indexTypeHasAny(type)) return true
-            val module = moduleForResourceFile(Paths.get(file.path)) ?: return false
+            val module = moduleForXmlFile(file) ?: return false
             return resourceRepo(module)?.types()?.contains(type) == true
         }
 
         override fun hasResource(file: VirtualFile, rClass: String, name: String): Boolean {
             val type = ResourceType.byRClass(rClass) ?: return true // unknown type → don't flag
             if (indexHasResource(type, name)) return true
-            val module = moduleForResourceFile(Paths.get(file.path)) ?: return false
+            val module = moduleForXmlFile(file) ?: return false
             return resourceRepo(module)?.has(type, name) == true
+        }
+
+        /** The Android module of a resource XML or a manifest. */
+        private fun moduleForXmlFile(file: VirtualFile): Module? = Paths.get(file.path).let { p ->
+            moduleForResourceFile(p) ?: moduleForManifestFile(p)?.takeIf { it.facets.get(AndroidFacet.KEY) != null }
         }
 
         override fun isValueType(rClass: String): Boolean = resources.isValueType(rClass)
@@ -3997,6 +4623,23 @@ class IdeServices private constructor(
                 else -> null
             }
         }
+    }
+
+    /** The diagnostics last published for [file] (every language's), for a fix that looks across the file. */
+    internal fun publishedDiagnostics(file: VirtualFile): List<dev.ide.analysis.Diagnostic> =
+        runCatching { analysisEngine.diagnostics(file) }.getOrDefault(emptyList())
+
+    /**
+     * The libraries [file]'s code uses (imports, class names, layout tags) that its module does not have, read off
+     * the file's published diagnostics, with the module. Null for a file outside every module.
+     */
+    internal fun missingLibrariesIn(file: Path, text: String): Pair<Module, List<dev.ide.core.services.MissingLibraries.Need>>? {
+        val module = moduleForEditableFile(file) ?: return null
+        val diagnostics = publishedDiagnostics(store.vfs.fileFor(file))
+        if (diagnostics.isEmpty()) return module to emptyList()
+        return module to dev.ide.core.analysis.MissingLibraryScan.needs(
+            dependencies.missingLibraries, diagnostics, text, module, indexService,
+        )
     }
 
     /** [module]'s `AndroidManifest.xml` as the facet names it, or null for a non-Android module. */
@@ -4076,17 +4719,21 @@ class IdeServices private constructor(
         if (realView) {
             // realViewPreview publishes its pipeline stage to _realViewProgress (the status chip); clear it
             // here so every exit path (success or owned fallback) leaves the chip idle.
+            // One at a time: the link works in the module's own folders, and a render the user is waiting for
+            // that arrives during the warm-up ([prewarmLayoutPreview]) waits for it and then finds its work done.
             return try {
-                realViewPreview(
-                    module,
-                    repo,
-                    cached.fingerprint,
-                    themeName,
-                    title,
-                    file,
-                    text,
-                    request
-                )
+                synchronized(realViewLock) {
+                    realViewPreview(
+                        module,
+                        repo,
+                        cached.fingerprint,
+                        themeName,
+                        title,
+                        file,
+                        text,
+                        request
+                    )
+                }
             } finally {
                 _realViewProgress.value = null
             }
@@ -4154,6 +4801,10 @@ class IdeServices private constructor(
         )
     }
 
+    @Volatile private var previewAapt2Daemon: dev.ide.android.support.tools.Aapt2Daemon? = null
+
+    private val realViewLock = Any()
+
     /** Relinks the build's compiled resources with the live editor buffer for the real-view preview, so the
      *  edited (or newly added) layout renders. Null when no Android tooling is wired (desktop). */
     private val previewResourceLinker: PreviewResourceLinker? by lazy {
@@ -4162,9 +4813,105 @@ class IdeServices private constructor(
             .takeIf { it.hasNativeTools() } ?: return@lazy null
         val cache = (sharedCachesRoot ?: store.rootPath).resolve("caches").resolve("preview-res")
         PreviewResourceLinker(
-            Aapt2Subprocess(sdk.aapt2), t.androidJar, cache,
+            // A long-lived aapt2: the preview relinks one layout per edit, and two process launches were most of that.
+            Aapt2Subprocess(sdk.aapt2, dev.ide.android.support.tools.Aapt2Daemon(sdk.aapt2).also { previewAapt2Daemon = it }), t.androidJar, cache,
+            // The cache is every project's: two with an `app` module must not link into one folder.
+            projectId = Integer.toHexString(store.rootPath.toAbsolutePath().normalize().toString().hashCode()),
         )
     }
+
+    /**
+     * The shareable report for a diagnostic the user says is wrong: the diagnostic, the flagged file, and what
+     * the editor resolved it against (the module, its platform, its classpath and which entries declare the
+     * classes the file imports). See [FalseErrorReport].
+     */
+    fun falseErrorReport(file: Path, text: String, startOffset: Int, endOffset: Int, message: String, severity: String): String {
+        val module = moduleForFile(file) ?: moduleForEditableFile(file)
+        val language = languageFor(file)
+        val context = module?.let { m -> runCatching { compilationContext(m, language) }.getOrNull() }
+        val target = file.toAbsolutePath().normalize()
+        val sourceSet = module?.sourceSets?.firstOrNull { set ->
+            set.contentRoots.any { target.startsWith(Paths.get(it.dir.path).toAbsolutePath().normalize()) }
+        }
+        val sdk = module?.let { runCatching { dev.ide.model.SdkResolution.sdkFor(store.workspace, it) }.getOrNull() }
+        val facts = ArrayList<Pair<String, String>>()
+        module?.facets?.get(AndroidFacet.KEY)?.let { f ->
+            facts += "compileSdk" to f.compileSdk.toString()
+            facts += "minSdk" to f.minSdk.toString()
+            facts += "targetSdk" to f.targetSdk.toString()
+            facts += "Active variant" to runCatching { activeVariant(module) }.getOrDefault("unknown")
+        }
+        fun entries(list: List<dev.ide.model.ClasspathEntry>) =
+            list.map { FalseErrorReport.Entry(Paths.get(it.root.path), it.kind.toString()) }
+        val index = _indexStatus.value
+        return FalseErrorReport.render(
+            FalseErrorReport.Input(
+                appVersion = env.hostVersion,
+                host = FalseErrorReports.hostDescription(),
+                severity = severity,
+                message = message,
+                file = file,
+                text = text,
+                startOffset = startOffset,
+                endOffset = endOffset,
+                language = language.id,
+                projectRoot = runCatching { workspaceRoot }.getOrNull(),
+                moduleName = module?.name,
+                moduleType = module?.type?.id,
+                languageLevel = module?.languageLevel?.toString(),
+                sourceSet = sourceSet?.let { "${it.name} (${it.scope})" },
+                platformSdk = sdk?.let { "${it.name} (${it.kind})" },
+                moduleFacts = facts,
+                indexState = if (index.building) "building (${index.phase.ifEmpty { index.message }})" else "ready",
+                boot = context?.let { entries(it.bootClasspath.entries) }.orEmpty(),
+                classpath = context?.let { entries(it.classpath.entries) }.orEmpty(),
+                dependencies = module?.dependencies.orEmpty().map { d ->
+                    val name = when (d) {
+                        is LibraryDependency -> d.library.name
+                        is ModuleDependency -> "module ${d.target.value}"
+                        is dev.ide.model.SdkDependency -> "sdk ${d.sdk}"
+                        is dev.ide.model.PlatformDependency -> "bom ${d.bom}"
+                        else -> d.toString()
+                    }
+                    FalseErrorReport.Dependency(d.scope.toString(), name, d.exported)
+                },
+                recentLog = dev.ide.platform.log.Log.recent().takeLast(FalseErrorReports.LOG_LINES).map { r ->
+                    "[${r.level}] ${r.tag}: ${r.message}" + (r.throwable?.let { " (${it.javaClass.simpleName}: ${it.message})" } ?: "")
+                },
+            ),
+        )
+    }
+
+    /** The runtime library jars last resolved for a module's real-view render; see [previewRuntimeLibs]. */
+    private class CachedRuntimeLibs(val key: String, val dexJars: List<Path>)
+
+    private val runtimeLibsCache = ConcurrentHashMap<String, CachedRuntimeLibs>()
+
+    /**
+     * [AndroidLibraries.resolve]'s runtime jars for the real-view render, resolved once per model state instead
+     * of on every render: it classifies every library and checks each exploded AAR (about 12ms for a Material
+     * project, a quarter of a render that changed nothing), for an answer no keystroke in a layout changes. Dropped
+     * with the other preview caches on any model or variant change ([invalidateAnalyzers]), and not reused once
+     * a jar has gone from disk (a clean removes the exploded AARs).
+     */
+    private fun previewRuntimeLibs(module: Module, explodeRoot: Path, configurations: Set<String>?): List<Path>? {
+        val key = "$explodeRoot|$configurations"
+        runtimeLibsCache[module.id.value]?.let { c ->
+            if (c.key == key && c.dexJars.all { Files.exists(it) }) return c.dexJars
+        }
+        val resolved = runCatching { AndroidLibraries.resolve(module, explodeRoot, configurations) }.getOrNull() ?: return null
+        runtimeLibsCache[module.id.value] = CachedRuntimeLibs(key, resolved.dexJars)
+        return resolved.dexJars
+    }
+
+    /** Whether the last real-view render inflated the layout from its text without a relink (diagnostics, tests). */
+    @Volatile var lastRealViewUsedRawLayout: Boolean = false
+        private set
+
+    /** The Preview page's "Skip aapt2 for layout-only edits" toggle (default on). */
+    private fun rawLayoutInflationEnabled(): Boolean =
+        projectPref("settings.${dev.ide.core.settings.BuiltInSettingsPages.PREVIEW}.${dev.ide.core.settings.BuiltInSettingsPages.LAYOUT_RAW_INFLATION}")
+            ?.toBooleanStrictOrNull() ?: true
 
     /** The logical dp of a pixel size at [density]: the preview frame is authored in dp and sent as pixels. */
     private fun dpOf(px: Int, density: Float): Int =
@@ -4187,6 +4934,8 @@ class IdeServices private constructor(
         file: Path,
         text: String,
         request: dev.ide.preview.PreviewRequest,
+        /** False on the retry after a raw-layout render asked for the linked path ([RealViewRuntime.RAW_FALLBACK]). */
+        allowRaw: Boolean = true,
     ): LayoutPreviewResult? {
         // [repo] may be the last repository built rather than one matching this edit (see [layoutPreview]): the
         // real-view render reads resources from the linked table, not from it. Owned rendering draws from the
@@ -4207,7 +4956,9 @@ class IdeServices private constructor(
         val selectedVariant = AndroidVariants.select(module, activeVariant(module))
             ?: AndroidVariants.defaultVariant(module)
         val variant = selectedVariant?.name ?: "debug"
+        val tVariant = System.nanoTime()
         val resDirs = AndroidResources.resourceDirs(module, store.workspace)
+        val tResDirs = System.nanoTime()
 
         // The runtime library set + the AAR package names, resolved once. Must be the RUNTIME set (what the APK
         // packages), NOT the compile classpath: a Material widget's `implementation` transitives (e.g.
@@ -4217,20 +4968,50 @@ class IdeServices private constructor(
         // + user custom views. The VM interprets these jars directly (no dexing).
         val explodeRoot =
             AndroidBuildSystem.explodedAarPath(module, variant)
-        val resolved = runCatching {
-            AndroidLibraries.resolve(
-                module,
-                explodeRoot,
-                selectedVariant?.configurations
-            )
-        }.getOrNull()
+        val resolvedDexJars = previewRuntimeLibs(module, explodeRoot, selectedVariant?.configurations)
         val tResolved = System.nanoTime()
         // Relink the live buffer over the project's resources so the preview reflects the edited (or newly
         // added) layout. The linker self-builds its base from the live res tree, so a prior successful build
         // is NOT required and edits to other resources show. It also generates a preview `R.jar` with ids matching
         // the relinked arsc (every library's `R` resolves to the app's in the renderer), so the preview no longer
         // depends on a prior build's (id-mismatched, possibly absent) R.jar.
-        val linked = previewResourceLinker?.link(
+        // A runtime that reads the resource folders itself (layoutlib, on a host with no Android framework)
+        // needs no linked table and no R.jar: nothing is linked for it.
+        val sourceResources = runtime.readsSourceResources
+        val compileLibraryResDirs = runCatching { AndroidResources.libraryResourceDirs(module, store.workspace) }.getOrDefault(emptyList())
+        // A runtime that reads the folders itself also makes each library's `R` from them, and what runs is the
+        // RUNTIME set of libraries: one that is only there at run time (Compose's `customview-poolingcontainer`)
+        // has an `R` its classes ask for all the same, so its resources are read too.
+        // Such a library may have been unpacked for its classes alone (nothing compiled against its
+        // resources): the rest of it is then unpacked here, from the archive beside it.
+        val libraryResDirs = if (!sourceResources) compileLibraryResDirs else (compileLibraryResDirs + resolvedDexJars.orEmpty()
+            .filter { it.fileName?.toString() == "classes.jar" }
+            .mapNotNull { jar ->
+                val unpacked = jar.parent ?: return@mapNotNull null
+                val res = unpacked.resolve("res")
+                if (Files.isDirectory(res)) return@mapNotNull res
+                val archive = unpacked.resolveSibling(unpacked.fileName.toString().removeSuffix("-exploded") + ".aar")
+                if (!Files.isRegularFile(archive)) return@mapNotNull null
+                runCatching {
+                    // Shared across projects: the unpacked folder is named after the AAR's own path, which for a
+                    // downloaded library is the shared download cache, so every project gets the same folder for
+                    // the same AAR. The unpack is atomic, so the IDE and the preview process can race on it.
+                    dev.ide.android.support.tools.AarExtractor.explode(
+                        archive,
+                        (sharedCachesRoot?.resolve("caches") ?: store.rootPath.resolve(".platform").resolve("caches")).resolve("preview-aar")
+                            .resolve(dev.ide.android.support.tools.AarExtractor.explodeDirName(archive)),
+                    ).resDir
+                }.getOrNull()
+            }).distinct()
+        // A layout-only edit needs no relink when the runtime can inflate the layout's text itself: the last linked
+        // table still holds every other resource. reuseTable says null whenever aapt2 is needed after all.
+        val rawTable = if (sourceResources || !allowRaw || !runtime.inflatesRawLayouts || !rawLayoutInflationEnabled()) null
+        else previewResourceLinker?.reuseTable(
+            module, variant, resDirs, file, text, facet.namespace, facet.minSdk, facet.targetSdk,
+            progress = { _realViewProgress.value = PreviewProgress(it) },
+            libraryResDirs = libraryResDirs,
+        )
+        val linked = if (sourceResources) null else rawTable?.result ?: previewResourceLinker?.link(
             module,
             variant,
             resDirs,
@@ -4240,6 +5021,7 @@ class IdeServices private constructor(
             facet.minSdk,
             facet.targetSdk,
             progress = { _realViewProgress.value = PreviewProgress(it) },
+            libraryResDirs = libraryResDirs,
         )
         val tLinked = System.nanoTime()
         // Broken project resources: report them. Rendering the build's last resources.ap_ (or owned rendering)
@@ -4256,7 +5038,7 @@ class IdeServices private constructor(
             )
         }
         // The resources.ap_ to render against: the live relink, else the build's own, else owned rendering.
-        val resourcesAp = linked?.resourcesAp
+        val resourcesAp = if (sourceResources) null else linked?.resourcesAp
             ?: AndroidBuildSystem.resourcesApPath(module, variant)
                 .takeIf { Files.exists(it) }
             ?: return owned(
@@ -4264,10 +5046,10 @@ class IdeServices private constructor(
             )
         // The R.jar: prefer the relink's (ids match the relinked arsc AND it covers every lib package); fall
         // back to the build's if the relink didn't produce one (e.g. it used the build's compiled-flats base).
-        val rJar = linked?.rJar?.takeIf { Files.exists(it) }
+        val rJar = if (sourceResources) null else linked?.rJar?.takeIf { Files.exists(it) }
             ?: AndroidBuildSystem.rJarPath(module, variant)
                 .takeIf { Files.exists(it) }
-        val runtimeLibs = resolved?.dexJars ?: emptyList()
+        val runtimeLibs = resolvedDexJars ?: emptyList()
         // The real-view runtime always INTERPRETS the library + project view classes with the bytecode VM
         // instead of dexing them onto a DexClassLoader. Nothing downloaded or user-built is loaded into ART,
         // which sidesteps Google Play's Device-and-Network-Abuse "DDL" scorer — and a project-SOURCE custom view
@@ -4280,7 +5062,8 @@ class IdeServices private constructor(
                     AndroidBuildSystem.classesPath(it, variant),
                     AndroidBuildSystem.kotlinClassesPath(it, variant),
                 )
-            }.filter { Files.isDirectory(it) }
+            }.filter { Files.isDirectory(it) } +
+                listOfNotNull(if (sourceResources) sourceViewClasses(text) else null)
         // EXTERNAL libraries (the maven/AAR runtime set) are dexed via the shared cache; the project's own code
         // arrives PRE-DEXED (above) and needs no re-dex. The readiness gate + the render must key the shared cache
         // the SAME way the build does — an external lib desugars against the external set alone. A single combined
@@ -4296,7 +5079,7 @@ class IdeServices private constructor(
         // the preview R.jar — no dexing, no DexClassLoader.
         val classpath = externalJars + projectClassDirs + listOfNotNull(rJar, linked?.toolsJar)
         Log.logger("ide.preview").info(
-            "real-view (interpret) resolved=${resolved != null} runtimeLibs=${runtimeLibs.size} " +
+            "real-view (interpret) resolved=${resolvedDexJars != null} runtimeLibs=${runtimeLibs.size} " +
                 "externalJars=${externalJars.size} projectDirs=${projectClassDirs.size} rJar=${rJar != null} " +
                 "classpath=${classpath.size}"
         )
@@ -4327,6 +5110,15 @@ class IdeServices private constructor(
             screenHeightDp = config.screenHeightDp,
             smallestWidthDp = config.smallestWidthDp,
             rtl = config.rtl,
+            renderScale = request.renderScale,
+            resourceDirs = if (sourceResources) libraryResDirs + resDirs else emptyList(),
+            resourcePackages = if (sourceResources) listOf(facet.namespace) + libraryPackages(libraryResDirs) else emptyList(),
+            layoutFile = if (sourceResources) liveLayoutFile(module, file, text) else null,
+            builtResourceIds = if (sourceResources) AndroidBuildSystem.rJarPath(module, variant).resolveSibling("R.txt").takeIf { Files.isRegularFile(it) } else null,
+            rawLayoutText = rawTable?.text,
+            // Sent with every linked render, not only raw ones: the runtime reads them ahead of the first raw render.
+            attrResourceDirs = if (sourceResources) emptyList() else resDirs.filter { it !in libraryResDirs },
+            libraryAttrResourceDirs = if (sourceResources) emptyList() else libraryResDirs,
         ).apply {
             stageListener = { _realViewProgress.value = PreviewProgress(it) }
         }
@@ -4336,10 +5128,16 @@ class IdeServices private constructor(
             RealViewResult(null, error = t.message ?: t.javaClass.simpleName)
         }
         val tRendered = System.nanoTime()
+        lastRealViewUsedRawLayout = rawTable != null && result?.error == null
+        if (rawTable != null && result?.error?.startsWith(RealViewRuntime.RAW_FALLBACK) == true) {
+            Log.logger("ide.preview").info("real-view raw render declined (${result.error}); relinking")
+            return realViewPreview(module, repo, fingerprint, themeName, title, file, text, request, allowRaw = false)
+        }
         // The render is a live native Bitmap on device (no PNG round-trip) or PNG bytes as the portable form.
         val nativeImage = result?.nativeBitmap
         val png = result?.pngBytes
-        if (nativeImage == null && png == null) {
+        val argb = result?.argb
+        if (nativeImage == null && png == null && argb == null) {
             return owned(
                 "Real-view render unavailable (${result?.error ?: "no result"}). Showing Legacy Rendering"
             )
@@ -4352,7 +5150,10 @@ class IdeServices private constructor(
         // Trace each captured view back to its `<Tag …>` in the live buffer (stamping sourceOffset) so the
         // Preview can open the editable attribute editor on tap. Best-effort — a failure leaves the tree
         // unstamped (read-only), never breaking the render.
-        val viewTree = result.viewTree?.let { vt ->
+        val viewTree = result.viewTree?.let { captured ->
+            // A view whose id only the unsaved buffer declares was rendered with a spare id (the quick relink's
+            // stand-in, see PreviewResourceLinker.withSpareIds): give it its own name back before matching by id.
+            val vt = linked?.idAliases?.takeIf { it.isNotEmpty() }?.let { renameIds(captured, it) } ?: captured
             runCatching {
                 LayoutSourceMapper.stamp(
                     vt,
@@ -4362,9 +5163,10 @@ class IdeServices private constructor(
         }
         fun ms(a: Long, b: Long) = (b - a) / 1_000_000
         Log.logger("ide.preview").info(
-            "real-view host '${req.layoutName}': repo=${previewRepoNanos / 1_000_000}ms resolve=${ms(t0, tResolved)}ms " +
-                "link=${ms(tResolved, tLinked)}ms classpath=${ms(tLinked, tRender)}ms render=${ms(tRender, tRendered)}ms " +
-                "stamp=${ms(tRendered, System.nanoTime())}ms"
+            "real-view host '${req.layoutName}': repo=${previewRepoNanos / 1_000_000}ms resolve=${ms(t0, tResolved)}ms (variant=${ms(t0, tVariant)} resDirs=${ms(tVariant, tResDirs)} libs=${ms(tResDirs, tResolved)}) " +
+                "link=${ms(tResolved, tLinked)}ms${if (rawTable != null) " (raw: no relink)" else ""} classpath=${ms(tLinked, tRender)}ms render=${ms(tRender, tRendered)}ms " +
+                "stamp=${ms(tRendered, System.nanoTime())}ms" +
+                (previewAapt2Daemon?.let { " aapt2-daemon=${it.served} served/${it.declined} declined" } ?: "")
         )
         return LayoutPreviewResult(
             root,
@@ -4373,9 +5175,43 @@ class IdeServices private constructor(
             request.density,
             renderedImage = png,
             renderedNativeImage = nativeImage,
+            renderedArgb = argb,
+            renderedArgbWidth = if (argb != null) result.width else 0,
+            renderedArgbHeight = if (argb != null) result.height else 0,
             viewTree = viewTree,
+            // The views that rendered as a stand-in or failed mid-frame (the rest of the frame rendered).
+            problems = result.problems.map { line ->
+                dev.ide.preview.PreviewProblem(line.substringBefore('\t'), line.substringAfter('\t', line))
+            },
         )
     }
+
+    /**
+     * The package of each library whose resources are in [libraryResDirs], read from the manifest beside its
+     * `res/` (an exploded AAR keeps both in one folder). These are the packages library code reads `R` from.
+     */
+    private fun libraryPackages(libraryResDirs: List<Path>): List<String> = libraryResDirs.mapNotNull { res ->
+        val manifest = res.resolveSibling("AndroidManifest.xml")
+        if (!Files.isRegularFile(manifest)) return@mapNotNull null
+        runCatching { Regex("package=\"([^\"]+)\"").find(manifest.readText())?.groupValues?.get(1) }.getOrNull()
+    }.distinct()
+
+    /**
+     * The live buffer as a file, for a runtime that reads layouts from disk: beside nothing of the project's,
+     * under the module's preview cache, and named as the layout is so errors name the file the user knows.
+     */
+    private fun liveLayoutFile(module: Module, file: Path, text: String): Path? = runCatching {
+        val dir = workspaceRoot.resolve(".platform/preview/live-layout/${module.name}")
+        Files.createDirectories(dir)
+        dir.resolve(file.fileName.toString()).also { it.writeText(text) }
+    }.getOrNull()
+
+    /** [node] and its subtree with every id in [aliases] replaced by the name it stands for. */
+    private fun renameIds(node: dev.ide.preview.PreviewViewNode, aliases: Map<String, String>): dev.ide.preview.PreviewViewNode =
+        dev.ide.preview.PreviewViewNode(
+            node.className, node.id?.let { aliases[it] ?: it }, node.left, node.top, node.right, node.bottom,
+            node.properties, node.children.map { renameIds(it, aliases) }, node.sourceOffset,
+        )
 
     /** Parse the live layout buffer into the tolerant XML DOM (with source offsets) for the attribute editor. */
     private fun parseLayoutXml(file: Path, text: String): XmlParsedFile =
@@ -4435,6 +5271,115 @@ class IdeServices private constructor(
                 it.resourceTypes.map { r -> r.rClass })
         }
         return LayoutElementInfo(tag.name ?: "", elementId(tag), tag.startOffset, setAttrs, addable)
+    }
+
+    /**
+     * The attributes a layout element [tag] may carry inside [parentTag] (null for the root), for the module [file]
+     * belongs to: the same hierarchy-aware SDK + library + project set the XML editor completes from. Null when
+     * [file] is not an Android resource of a module with XML support.
+     */
+    internal fun layoutAttributeSpecs(
+        file: Path,
+        tag: String,
+        parentTag: String?,
+    ): List<dev.ide.android.support.metadata.AttributeSpec>? {
+        val module = moduleForResourceFile(file) ?: return null
+        val contributor = androidXmlContributor(module) ?: return null
+        return contributor.allowedAttributes(tag, parentTag)
+    }
+
+    /** One resource for the layout services: its name, default-config value or file, and resolved color. */
+    internal class LayoutResourceInfo(val name: String, val value: String?, val file: String?, val argb: Int?, val library: Boolean = false)
+
+    /**
+     * The module's resources of the R class [rClass] for [file]'s module, default configuration first, with
+     * colors resolved against the app theme. Null when [file] is not in an Android module.
+     */
+    internal fun layoutResources(file: Path, rClass: String): List<LayoutResourceInfo>? {
+        val module = moduleForResourceFile(file) ?: return null
+        val type = ResourceType.byRClass(rClass) ?: return emptyList()
+        // Ids and layout names come from layout files, the open buffer included; every other type is a value.
+        val cached = if (type == ResourceType.ID || type == ResourceType.LAYOUT) resourceRepository(module) else resourceRepositoryForValues(module)
+        val repo = cached?.repo ?: return null
+        val theme = manifestThemeAndLabel(module, repo).first
+        val values = dev.ide.preview.impl.ProjectPreviewResources(repo, 1f, themeName = theme)
+        // The project's own res dirs (this module and the modules it depends on); anything else came from a library.
+        val own = runCatching { AndroidResources.projectResourceDirs(module, store.workspace) }.getOrDefault(emptyList())
+            .map { it.toAbsolutePath().normalize() }
+        return repo.names(type).sorted().map { name ->
+            val defs = repo.definitions(type, name)
+            val def = defs.firstOrNull { it.qualifier.isEmpty() } ?: defs.first()
+            val argb = if (type == ResourceType.COLOR) {
+                (values.resolve("@color/$name", dev.ide.preview.ValueFormat.COLOR) as? dev.ide.preview.ResolvedValue.Color)?.argb
+            } else null
+            val library = defs.none { d -> d.source?.toAbsolutePath()?.normalize()?.let { src -> own.any { src.startsWith(it) } } == true }
+            LayoutResourceInfo(name, def.value, def.source?.toString(), argb, library)
+        }
+    }
+
+    /**
+     * The module to compile so the preview of layout [file] ([text]) shows the project's own views as they are
+     * now, with its active variant, or null when none is needed: every project view the layout names has a
+     * compiled class no older than its source. The preview interprets compiled classes, so a view never built, or
+     * edited since, would otherwise render as a stand-in or stale.
+     */
+    internal fun projectViewsToCompile(file: Path, text: String): Triple<String, String, Long>? {
+        // Only the real-view runtime reads compiled classes; the approximate renderer compiles its own.
+        val runtime = realViewRuntime ?: return null
+        // A runtime that reads the project's sources has no build behind it: its views are compiled for the
+        // preview alone (see sourceViewClasses).
+        if (runtime.readsSourceResources) return null
+        val module = moduleForResourceFile(file) ?: return null
+        val refs = projectCustomViewRefs(text)
+        val fqns = refs.javaTags + refs.kotlinOnlyTags
+        if (fqns.isEmpty()) return null
+        val variant = activeVariant(module)
+        val closure = listOf(module) + modules().filter { it !== module }
+        for (fqn in fqns) {
+            val rel = fqn.replace('.', '/')
+            for (m in closure) {
+                val source = sourceRoots(m).asSequence().flatMap { r -> sequenceOf(r.resolve("$rel.java"), r.resolve("$rel.kt")) }
+                    .firstOrNull { Files.isRegularFile(it) } ?: continue
+                val compiled = listOf(AndroidBuildSystem.classesPath(m, variant), AndroidBuildSystem.kotlinClassesPath(m, variant))
+                    .map { it.resolve("$rel.class") }.firstOrNull { Files.isRegularFile(it) }
+                val sourceTime = Files.getLastModifiedTime(source).toMillis()
+                val stale = compiled == null || sourceTime > Files.getLastModifiedTime(compiled).toMillis()
+                // Compiling the layout's module compiles the modules it depends on first. The source time keys
+                // the attempt, so a compile that fails is not retried until the source changes again.
+                if (stale) return Triple(module.name, variant, sourceTime)
+                break
+            }
+        }
+        return null
+    }
+
+    /** A view class for the layout palette: tag, holds children, and 0 = framework, 1 = library, 2 = project. */
+    internal class LayoutViewClassInfo(val tag: String, val isViewGroup: Boolean, val origin: Int, val doc: String?)
+
+    /** The view classes a layout in [file]'s module can use: framework widgets, library views, project views. */
+    internal fun layoutViewClasses(file: Path): List<LayoutViewClassInfo>? {
+        val module = moduleForResourceFile(file) ?: return null
+        val contributor = androidXmlContributor(module) ?: return null
+        val project = runCatching { currentSourceCustomViewScan().widgets }.getOrDefault(emptyList()).mapTo(HashSet()) { it.tag }
+        val out = ArrayList<LayoutViewClassInfo>()
+        val seen = HashSet<String>()
+        for (w in contributor.frameworkWidgets()) if (seen.add(w.tag)) out += LayoutViewClassInfo(w.tag, w.isViewGroup, 0, w.doc)
+        for (w in contributor.customViewTags()) if (seen.add(w.tag)) {
+            out += LayoutViewClassInfo(w.tag, w.isViewGroup, if (w.tag in project) 2 else 1, w.doc)
+        }
+        return out
+    }
+
+    /** The app theme's color attributes that resolve to a color, as (attr name, argb). */
+    internal fun layoutThemeColors(file: Path): List<Pair<String, Int>>? {
+        val module = moduleForResourceFile(file) ?: return null
+        val repo = resourceRepositoryForValues(module)?.repo ?: return null
+        val theme = manifestThemeAndLabel(module, repo).first ?: return emptyList()
+        val values = dev.ide.preview.impl.ProjectPreviewResources(repo, 1f, themeName = theme)
+        return THEME_COLOR_ATTRS.mapNotNull { a ->
+            (values.resolve("?attr/$a", dev.ide.preview.ValueFormat.COLOR) as? dev.ide.preview.ResolvedValue.Color)
+                ?.let { a to it.argb }
+        }
     }
 
     /**
@@ -4702,11 +5647,31 @@ class IdeServices private constructor(
     // the layout buffer being typed, so a content fingerprint over those files is the cache key — typing in
     // a layout hits the cache; saving a res or .java file changes the fingerprint and rebuilds.
 
+    /** [valuesFingerprint] is [fingerprint] without the open LAYOUT buffers (see [resourceRepositoryForValues]). */
     private class CachedRepo(
-        val fingerprint: String, val repo: ResourceRepository
+        val fingerprint: String, val repo: ResourceRepository, val valuesFingerprint: String = fingerprint,
     )
 
     private val repoCache = ConcurrentHashMap<String, CachedRepo>()
+
+    /** Parses res XML per file and remembers each, so a rebuild for one edited buffer re-parses only that file. */
+    private val resourceModel = dev.ide.android.support.resources.CachingResourceModel()
+
+    /**
+     * The on-disk half of a module's res fingerprint, reused while [resFilesEpoch] is unchanged and it is younger
+     * than [RES_DISK_FINGERPRINT_TTL_MS]. Computing it walks and stats every `.xml` under every res dir, AAR
+     * dependencies included, and the repository is asked for several times per completion and per diagnostics
+     * pass; on device that walk is a FUSE stat storm. The IDE's own file operations bump the epoch (they arrive
+     * as VFS events, which call [invalidateSyntheticClasses]); the TTL bounds how long a write from outside the
+     * IDE can go unseen. Unsaved edits don't need a walk at all: they are in the buffer half of the fingerprint.
+     */
+    private class DiskFingerprint(val epoch: Long, val at: Long, val value: String)
+    private val resDiskFingerprints = ConcurrentHashMap<String, DiskFingerprint>()
+    private val resFilesEpoch = java.util.concurrent.atomic.AtomicLong()
+
+    /** Content hash of each open res buffer, remembered per text instance (the overlay stores the same String). */
+    private class BufferHash(val text: String, val hash: String)
+    private val resBufferHashes = ConcurrentHashMap<Path, BufferHash>()
 
     /** Serializes resource-repository builds so concurrent first-callers (analysis + preview on project open)
      *  don't each launch a full parse of the same dependency `res/` set. */
@@ -4788,20 +5753,128 @@ class IdeServices private constructor(
      * re-parsed per use case. Rebuilt only when the module's res files change (the `.xml` fingerprint), and
      * stampede-guarded so concurrent first-callers don't each launch a full parse.
      */
+    /**
+     * Parse each Android module's resources in the background, so the editor's first pass doesn't. The first
+     * type name a Kotlin file resolves can reach the synthetic `R` class, which needs every resource XML of the
+     * module and its libraries parsed (~0.7 s on an emulator, on the engine thread, during the first preview or
+     * highlighting of a cold start). Started with each index pass: the res set follows the dependencies. The
+     * repository is keyed on the res files' fingerprint and built under [repoBuildLock], so a pass that asks while
+     * this runs waits for it instead of parsing a second time, and a stale one is never served.
+     */
+    private fun prewarmResourceRepositories() {
+        val android = runCatching { modules().filter { it.facets.get(AndroidFacet.KEY) != null } }.getOrDefault(emptyList())
+        if (android.isEmpty()) return
+        indexScope.launch(Dispatchers.IO) {
+            for (m in android) runCatching { resourceRepository(m) }
+        }
+    }
+
+    /** What [prewarmLayoutPreview] last rendered for (the module and its libraries), so a pass that changed neither does not render again. */
+    @Volatile private var warmedLayoutPreview: String? = null
+
+    /**
+     * Render one of the project's layouts in the background once it has opened, so the first layout the user
+     * opens does not pay for what only the first render does: the libraries' resources compiled and the table
+     * linked, the `R` jar made, the preview process started, the libraries' jars opened and their view classes
+     * read (3.3 s of a first render on an emulator, against 40 ms for the next). What is rendered is thrown away;
+     * what it left behind is what the user's layout needs, whichever one it is.
+     *
+     * Only for the runtime that links a table (a device's) and only for a project that has a layout. Where
+     * memory is tight the table is linked and nothing is rendered: that is half of the first render's time and
+     * starts no process, where the render starts the preview's, which a project that never shows a layout
+     * would not. Not before the project's libraries are there (a new project's are still being downloaded when
+     * its first pass ends, and the pass that follows them comes back here). Again when the libraries change,
+     * since most of that work is theirs.
+     */
+    private fun prewarmLayoutPreview() {
+        val runtime = realViewRuntime ?: return
+        if (runtime.readsSourceResources) return
+        indexScope.launch(Dispatchers.IO) {
+            runCatching {
+                for (m in modules()) {
+                    val facet = m.facets.get(AndroidFacet.KEY) ?: continue
+                    if (!facet.isApplication) continue
+                    val layout = AndroidResources.projectResourceDirs(m, store.workspace).asReversed().firstNotNullOfOrNull { res ->
+                        val dir = res.resolve("layout")
+                        if (!Files.isDirectory(dir)) null
+                        else Files.list(dir).use { files -> files.filter { it.toString().endsWith(".xml") }.sorted().findFirst().orElse(null) }
+                    } ?: continue
+                    val selected = AndroidVariants.select(m, activeVariant(m)) ?: AndroidVariants.defaultVariant(m)
+                    val variant = selected?.name ?: "debug"
+                    val libraries = AndroidResources.libraryResourceDirs(m, store.workspace)
+                    val declaresLibraries = m.dependencies.any { it is dev.ide.model.LibraryDependency }
+                    if (declaresLibraries && previewRuntimeLibs(m, AndroidBuildSystem.explodedAarPath(m, variant), selected?.configurations).isNullOrEmpty()) {
+                        return@runCatching
+                    }
+                    val key = m.id.value + "|" + libraries.joinToString("|")
+                    // Claimed before it is rendered: two passes that end together must not both render.
+                    synchronized(realViewLock) {
+                        if (key == warmedLayoutPreview) return@runCatching
+                        warmedLayoutPreview = key
+                    }
+                    val started = System.nanoTime()
+                    val text = layout.readText()
+                    val how = if (DeviceMemory.isLow) {
+                        synchronized(realViewLock) {
+                            previewResourceLinker?.link(
+                                m, variant, AndroidResources.resourceDirs(m, store.workspace), layout, text,
+                                facet.namespace, facet.minSdk, facet.targetSdk, libraryResDirs = libraries,
+                            )
+                        }
+                        "linked"
+                    } else {
+                        val warmed = layoutPreview(
+                            layout, text,
+                            dev.ide.preview.PreviewRequest(widthPx = 1080, heightPx = 2140, density = 2.75f, realViews = true),
+                        )
+                        if (warmed?.renderedNativeImage == null && warmed?.renderedImage == null) "tried (it did not render)" else "rendered"
+                    }
+                    Log.logger("ide.preview").info(
+                        "layout preview warmed: '${layout.fileName}' $how in ${(System.nanoTime() - started) / 1_000_000}ms"
+                    )
+                    // One module: the process, the libraries' classes and their compiled resources are shared.
+                    return@runCatching
+                }
+            }.onFailure { Log.logger("ide.preview").info("layout preview not warmed: $it") }
+        }
+    }
+
     private fun resourceRepository(module: Module): CachedRepo? {
         val key = module.id.value
         val resDirs = runCatching { AndroidResources.resourceDirs(module, store.workspace) }.getOrDefault(emptyList())
         // Fingerprint the res FILES on disk PLUS any open editor buffer of a res `.xml` under those dirs — so an
         // UNSAVED edit (a just-typed `<string>`) produces a fresh fingerprint and rebuilds the repository, and
         // the synthetic `R` sees the new resource before the file is saved (matching the live XML `@string/` path).
-        val fp = filesFingerprint(resDirs, ".xml") + resourceBufferFingerprint(resDirs)
+        val disk = resDiskFingerprint(key, resDirs)
+        val fp = disk + resourceBufferFingerprint(resDirs)
         repoCache[key]?.let { if (it.fingerprint == fp) return it }
         return synchronized(repoBuildLock) {
             val cur = repoCache[key]
             if (cur != null && cur.fingerprint == fp) cur
-            else runCatching { AndroidResources.repository(module, store.workspace, textOverride = ::resourceBufferText) }
-                .getOrNull()?.let { CachedRepo(fp, it).also { c -> repoCache[key] = c } }
+            else runCatching { AndroidResources.repository(module, store.workspace, resourceModel, textOverride = ::resourceBufferText) }
+                .getOrNull()?.let {
+                    CachedRepo(fp, it, disk + resourceBufferFingerprint(resDirs, layouts = false)).also { c -> repoCache[key] = c }
+                }
         }
+    }
+
+    /**
+     * The repository for questions about resource VALUES (strings, colors, the theme), which an open layout's
+     * unsaved buffer cannot change: a layout contributes only its own name and the ids it declares. So a cached
+     * repository that differs from the live state only in open layout buffers answers as well as a fresh one.
+     * The layout editor asks for the project's strings after every render: warm, a rebuild re-parses only the
+     * edited buffer and is cheap, but while the first index pass runs it measured 3 s to 22 s on an emulator per
+     * ask, each one queued on the background lane in front of the preview's next render.
+     */
+    private fun resourceRepositoryForValues(module: Module): CachedRepo? {
+        val key = module.id.value
+        repoCache[key]?.let { cached ->
+            val resDirs = runCatching { AndroidResources.resourceDirs(module, store.workspace) }.getOrDefault(emptyList())
+            if (cached.valuesFingerprint == resDiskFingerprint(key, resDirs) + resourceBufferFingerprint(resDirs, layouts = false)) {
+                return cached
+            }
+        }
+        return resourceRepository(module)
     }
 
     /** The live editor-buffer text of an open `res/` file, or null (the parser then reads disk). */
@@ -4809,14 +5882,27 @@ class IdeServices private constructor(
 
     /** A fingerprint fragment for every open `.xml` buffer under [resDirs] (path + content hash), so an unsaved
      *  resource edit invalidates the repository cache. Empty when nothing under res/ is open. */
-    private fun resourceBufferFingerprint(resDirs: List<Path>): String {
+    private fun resourceBufferFingerprint(resDirs: List<Path>, layouts: Boolean = true): String {
         if (resDirs.isEmpty() || openDocuments.isEmpty()) return ""
         val norm = resDirs.map { it.toAbsolutePath().normalize() }
         return openDocuments.entries.asSequence()
             .filter { (p, _) -> p.toString().endsWith(".xml") && norm.any { p.startsWith(it) } }
-            .map { (p, text) -> "$p:${dev.ide.platform.ContentHash.of(text).value}" }
+            .filter { (p, _) -> layouts || p.parent?.fileName?.toString()?.startsWith("layout") != true }
+            .map { (p, text) -> "$p:${bufferHash(p, text)}" }
             .sorted().joinToString("|", prefix = "|buf:")
             .takeIf { it != "|buf:" } ?: ""
+    }
+
+    private fun resDiskFingerprint(moduleKey: String, resDirs: List<Path>): String {
+        val epoch = resFilesEpoch.get()
+        val now = System.currentTimeMillis()
+        resDiskFingerprints[moduleKey]?.let { if (it.epoch == epoch && now - it.at < RES_DISK_FINGERPRINT_TTL_MS) return it.value }
+        return filesFingerprint(resDirs, ".xml").also { resDiskFingerprints[moduleKey] = DiskFingerprint(epoch, now, it) }
+    }
+
+    private fun bufferHash(path: Path, text: String): String {
+        resBufferHashes[path]?.let { if (it.text === text) return it.hash }
+        return dev.ide.platform.ContentHash.of(text).value.also { resBufferHashes[path] = BufferHash(text, it) }
     }
 
     /** The shared merged repository instance for [module] (see [resourceRepository]), or null. */
@@ -4847,7 +5933,7 @@ class IdeServices private constructor(
         for (root in roots) {
             if (!Files.isDirectory(root)) continue
             runCatching {
-                Files.walk(root).use { w ->
+                contentFilesUnder(root).let { w ->
                     w.filter { it.toString().endsWith(suffix) && Files.isRegularFile(it) }
                         .forEach { p ->
                             runCatching {
@@ -4901,9 +5987,7 @@ class IdeServices private constructor(
             // siblings/deps) resolve; library jars come from each module's analysis classpath.
             modules().forEach { m ->
                 sourceRoots(m).forEach { root ->
-                    if (Files.isDirectory(root)) Files.walk(root).use { w ->
-                        w.filter { it.toString().endsWith(".java") }.forEach { sources.add(it) }
-                    }
+                    contentFilesUnder(root).filterTo(sources) { it.toString().endsWith(".java") }
                 }
             }
             // Dedupe to one jar per artifact before dexing: flattening every module's classpath can present the
@@ -5013,6 +6097,89 @@ class IdeServices private constructor(
         "string" -> dev.ide.preview.ValueFormat.STRING
         "reference" -> dev.ide.preview.ValueFormat.REFERENCE
         else -> dev.ide.preview.ValueFormat.ANY
+    }
+
+    /** The last [sourceViewClasses] compile: the sources' stamp it was made from, and its classes (null: failed). */
+    @Volatile
+    private var sourceViews: Pair<Long, Path?>? = null
+    private val sourceViewsLock = Any()
+
+    /**
+     * The project's Java classes, compiled for a preview that has no build to take them from, or null when the
+     * layout ([text]) names no view of the project, or they do not compile.
+     *
+     * A host that renders from the resource folders (layoutlib, where there is no Android framework and so no
+     * build either) still has to run a project's own view, and a view is code. This is the build's Java compile
+     * without the build: the project's sources and the editor's own `R` against `android.jar`. It is made again
+     * when a source is saved, into a folder named for that state of the sources, so the renderer (which keeps
+     * its class loader for as long as its class path reads the same) sees a new one.
+     *
+     * The `R` it compiles against is not the one that runs: the renderer numbers resources itself. So `R`'s
+     * fields are not constants here, or javac would copy this `R`'s numbers into the classes. A source that
+     * needs them constant (`case R.id.x:`) is compiled again with them so, which runs with the wrong numbers
+     * in that one place and is better than not at all. Kotlin sources are not compiled: a Kotlin class is
+     * here in outline only, enough for the Java that names it.
+     */
+    private fun sourceViewClasses(text: String): Path? {
+        val refs = projectCustomViewRefs(text)
+        if (refs.javaTags.isEmpty() && refs.kotlinOnlyTags.isEmpty()) return null
+        val androidJar = previewAndroidJar() ?: return null
+        val javaSources = modules().flatMap { m -> sourceRoots(m).flatMap { root -> contentFilesUnder(root).filter { it.toString().endsWith(".java") } } }
+        var stamp = javaSources.size.toLong()
+        for (f in javaSources) stamp = stamp * 31 + runCatching { Files.getLastModifiedTime(f).toMillis() }.getOrDefault(0L) + f.toString().hashCode()
+        sourceViews?.let { if (it.first == stamp) return it.second }
+        synchronized(sourceViewsLock) {
+            sourceViews?.let { if (it.first == stamp) return it.second }
+            val started = System.nanoTime()
+            val work = store.rootPath.resolve(".platform/caches/preview-views")
+            val classes = runCatching {
+                work.toFile().deleteRecursively()
+                val srcDir = work.resolve("src")
+                val outDir = work.resolve(java.lang.Long.toHexString(stamp))
+                Files.createDirectories(outDir)
+                val deps = dedupeJarsForAndroidDex(
+                    modules().flatMap { m ->
+                        runCatching {
+                            ModuleCompilationContext.create(store.workspace, m, activeConfigs(m)).classpath.entries.map { Paths.get(it.root.path) }
+                        }.getOrDefault(emptyList())
+                    }.filter { Files.exists(it) }.distinct()
+                )
+                val boot = listOf(androidJar) + (androidTools?.desugarStubs ?: emptyList()) +
+                    listOfNotNull(androidJar.resolveSibling("core-lambda-stubs.jar").takeIf { Files.isRegularFile(it) })
+                val overlay = syntheticOverlay()
+                fun compile(constantIds: Boolean): JdtBatchCompiler.Result {
+                    val sources = ArrayList<Path>(javaSources)
+                    for ((fqn, src) in overlay) {
+                        val f = srcDir.resolve(fqn.replace('.', '/') + ".java")
+                        Files.createDirectories(f.parent)
+                        val java = String(src)
+                        val isR = fqn == "R" || fqn.endsWith(".R")
+                        Files.write(f, (if (isR && !constantIds) java.replace("static final int ", "static int ") else java).toByteArray())
+                        sources.add(f)
+                    }
+                    // Java 8 for the reason the build compiles at it: android.jar is the boot library, and ecj
+                    // takes a boot class path at no higher level.
+                    return JdtBatchCompiler.compile(sources, deps, outDir, sourceLevel = "8", bootClasspath = boot)
+                }
+                var result = compile(constantIds = false)
+                if (!result.success) result = compile(constantIds = true)
+                if (!result.success) {
+                    Log.logger("ide.preview").info("project views did not compile for the preview:\n${formatCompileErrors(result)}")
+                    return@runCatching null
+                }
+                // The renderer's own R is the one that runs.
+                Files.walk(outDir).use { w ->
+                    w.filter { val n = it.fileName.toString(); n == "R.class" || n.startsWith("R$") && n.endsWith(".class") }
+                        .forEach { runCatching { Files.delete(it) } }
+                }
+                outDir
+            }.onFailure { Log.logger("ide.preview").info("project views did not compile for the preview: $it") }.getOrNull()
+            Log.logger("ide.preview").info(
+                "project views for the preview: ${javaSources.size} sources in ${(System.nanoTime() - started) / 1_000_000}ms, ${if (classes != null) "compiled" else "failed"}"
+            )
+            sourceViews = stamp to classes
+            return classes
+        }
     }
 
     /** The `android.jar` for the preview compile: the device's bundled jar, else a desktop SDK's or the desktop
@@ -5198,14 +6365,8 @@ class IdeServices private constructor(
         override fun files(): Sequence<VirtualFile> {
             val out = ArrayList<VirtualFile>()
             for (m in modules()) for (root in sourceRoots(m)) {
-                if (!Files.isDirectory(root)) continue
-                runCatching {
-                    Files.walk(root).use { s ->
-                        // Every file the per-file pass would analyze (the same gate as targetFor), not just Java.
-                        s.filter { Files.isRegularFile(it) && isAnalyzable(it) }
-                            .forEach { out += store.vfs.fileFor(it) }
-                    }
-                }
+                // Every file the per-file pass would analyze (the same gate as targetFor), not just Java.
+                for (f in contentFilesUnder(root)) if (Files.isRegularFile(f) && isAnalyzable(f)) out += store.vfs.fileFor(f)
             }
             return out.asSequence()
         }
@@ -5228,6 +6389,9 @@ class IdeServices private constructor(
     override fun close() {
         // Stop being the app's active engine (only if a newer project hasn't already taken over).
         if (env.activeEngine === this) env.activeEngine = null
+        // This project's language servers: `shutdown` + `exit`, off this thread.
+        runCatching { languageServerFiles?.dispose() }
+        runCatching { env.languageServers.projectClosed(workspaceRoot) }
         analysisEngine.dispose()
         // The build/run cleanup (unblocking an in-flight run + clearing the process-global sandbox broker)
         // now happens in BuildService.dispose(), run when the workspace container is disposed by store.close().
@@ -5255,6 +6419,15 @@ class IdeServices private constructor(
     }
 
     companion object {
+        /** How long a module's on-disk res fingerprint is trusted without a VFS event (see [resDiskFingerprints]). */
+        private const val RES_DISK_FINGERPRINT_TTL_MS = 3_000L
+        /** Entries [kotlinLightClassLocation] keeps before starting over; a sweep needs one per member. */
+        private const val LIGHT_CLASS_OFFSET_MEMO_MAX = 512
+        /** The go-to kinds a [dev.ide.analysis.NavigationProvider] answers, as the editor's own. */
+        private val PLUGIN_NAV_KINDS = listOf(
+            dev.ide.lang.kotlin.NavKind.IMPLEMENTATION to dev.ide.analysis.NavigationKind.IMPLEMENTATION,
+            dev.ide.lang.kotlin.NavKind.TYPE_DECLARATION to dev.ide.analysis.NavigationKind.TYPE_DECLARATION,
+        )
         private const val PERMISSION_CONTEXT_TTL_NANOS = 2_000_000_000L
         private const val PLATFORM_PERMISSION = "android.permission."
         /** The name of the library [ensureKotlinStdlib] adds, and the prefix of a kotlin-stdlib jar. */
@@ -5346,10 +6519,16 @@ class IdeServices private constructor(
          * Android SDK so `android.*` resolves; with no SDK it falls back to a JDK (Java resolves, `android.*`
          * does not). Not used by the launchers — the IDE no longer seeds a demo on first run.
          */
-        fun bootstrapDemo(root: Path, sharedCachesRoot: Path? = null): IdeServices {
+        fun bootstrapDemo(
+            root: Path,
+            sharedCachesRoot: Path? = null,
+            /** A real-view renderer for the sample's layouts, as a host would register one. */
+            realViewRuntime: RealViewRuntime? = null,
+        ): IdeServices {
             if (Files.exists(root)) root.toFile().deleteRecursively()
             Files.createDirectories(root)
             val env = ApplicationEnvironment()
+            realViewRuntime?.let { runtime -> env.container.registerServiceIfAbsent(REAL_VIEW_RUNTIME) { runtime } }
             val (platform, store) = openStore(root, env)
             ensureSdks(
                 store,
@@ -5450,7 +6629,16 @@ class IdeServices private constructor(
 
         private fun ensureSdks(store: ProjectModelStore, primary: SdkData?, baseDir: Path) {
             val current = store.data.sdks.toMutableList()
-            if (current.isEmpty()) primary?.let { current.add(it) }
+            // A table written where the app no longer is names jars that are gone: an iOS app's bundle and
+            // container move on every update, a desktop JDK is uninstalled. Kept, every file of the project
+            // would resolve nothing ("Cannot resolve symbol 'String'"). The two SDKs this function installs are
+            // installed again; the per-platform ones are syncPlatformSdks' to look after.
+            val gone = current.filter { sdk ->
+                (sdk.name == primary?.name || sdk.name == CorePlatformProvider.SDK_NAME) &&
+                    sdk.bootClasspath.firstOrNull()?.let { Files.isRegularFile(Paths.get(it)) } != true
+            }
+            current.removeAll(gone)
+            if (current.isEmpty() || gone.any { it.name == primary?.name }) primary?.let { current.add(0, it) }
             if (current.none { it.kind == PlatformKind.JVM }) {
                 val androidLike = current.firstOrNull { it.kind == PlatformKind.ANDROID } ?: primary
                 coreJavaSdkFor(androidLike, baseDir)?.let { core ->
@@ -5478,13 +6666,27 @@ class IdeServices private constructor(
             return CorePlatformProvider.coreJavaSdk(
                 androidJar,
                 stubs,
-                baseDir.resolve(".platform/caches/core-platform")
+                baseDir.resolve(".platform/caches/core-platform"),
+                // A console program runs in the bytecode VM, which supplies the Java 21 API android.jar lacks
+                // (virtual-thread builders, ScopedValue, StructuredTaskScope): declare it, so it compiles too.
+                VmApiAdditions,
             )
         }
 
+        private object VmApiAdditions : CorePlatformProvider.ApiAdditions {
+            override val version get() = dev.ide.jvm.CoreJavaApiAdditions.VERSION
+            override fun rewrite(entryName: String, bytes: ByteArray) = dev.ide.jvm.CoreJavaApiAdditions.rewrite(entryName, bytes)
+            override fun additions(has: (String) -> Boolean) = dev.ide.jvm.CoreJavaApiAdditions.additions(has)
+        }
+
         /** Open an existing workspace at [root] (used by the "Open Project…" picker). */
-        fun open(root: Path): IdeServices {
+        fun open(
+            root: Path,
+            /** The host's real-view renderer, for one that has it but is not built through a ProjectManager. */
+            realViewRuntime: RealViewRuntime? = null,
+        ): IdeServices {
             val env = ApplicationEnvironment()
+            realViewRuntime?.let { runtime -> env.container.registerServiceIfAbsent(REAL_VIEW_RUNTIME) { runtime } }
             val (platform, store) = openStore(root, env)
             ensureSdks(store, defaultDesktopSdk(), root)
             return IdeServices(platform, store, env = env)
@@ -5562,6 +6764,9 @@ class IdeServices private constructor(
             // while deps stream in (progress on `depsState`). Decoupling the two means a slow/offline resolve
             // can't drop a declaration: it stays in `module.toml` and the next open retries it.
             val pending = template.dependencies(templateArgs)
+            // Before the declarations are queued: the first resolve must already see a repository that
+            // only the template's own coordinates are served from.
+            template.repositories(templateArgs).forEach { services.dependencies.addRepository(it.name, it.url) }
             services.dependencies.setPendingDependencies(pending)
             return services
         }
@@ -5640,6 +6845,8 @@ class IdeServices private constructor(
                 )
             }
             SyncStamp.write(root, importer.id.value, SyncStamp.match(root, importer.syncFiles()))
+            // What this import declared, so the first sync replaces only that (see SyncSnapshot).
+            SyncSnapshot.write(root, importer.id.value, model)
             return true
         }
 
@@ -5671,6 +6878,26 @@ class IdeServices private constructor(
         }
     }
 
+    /** The VFS subscription feeding the language servers' file watchers; null when no plugin registered one. */
+    @Volatile private var languageServerFiles: dev.ide.platform.MessageBusConnection? = null
+
+    /** Files whose diagnostics a language server changed on its own; the editor re-analyzes the open ones. */
+    val externalDiagnosticsChanged: kotlinx.coroutines.flow.Flow<Set<Path>> get() = env.languageServers.diagnosticsChanged
+
+    /**
+     * The language server support serving [file]'s language, or null. The editor uses it to do a pass's server
+     * round trip off the engine thread first ([dev.ide.lsp.client.LspLanguageSupport.prefetch]), so the engine
+     * call that follows is a lookup rather than a wait on another process.
+     */
+    /** [file]'s language id, as the file-type mappings route it (for diagnostics in the timing log). */
+    fun languageIdOf(file: Path): String = languageFor(file).id
+
+    fun languageServerFor(file: Path): dev.ide.lsp.client.LspLanguageSupport? =
+        if (env.languageServers.hasServers) env.languageServers.supportFor(languageFor(file)) else null
+
+    /** Edits a language server asked to make on its own; the editor applies them like a multi-file quick fix. */
+    val languageServerEdits: kotlinx.coroutines.flow.Flow<Map<Path, List<DocumentEdit>>> get() = env.languageServers.externalEdits
+
     /**
      * The last of construction, deliberately after every property: Kotlin runs property initializers and `init`
      * blocks in source order, so anything that can call back into this engine from ANOTHER thread must not
@@ -5688,6 +6915,14 @@ class IdeServices private constructor(
         // app registry). Set once the engine is fully constructed, so it can't be resolved half-built. The
         // backend re-asserts this on project swap; an engine clears it (if still itself) on close.
         env.activeEngine = this
+        // The language servers watch files through the client: a save, a create, a delete reaches them here.
+        if (env.languageServers.hasServers) {
+            languageServerFiles = store.bus.connect().also { conn ->
+                conn.subscribe(dev.ide.vfs.VfsTopics.CHANGES, dev.ide.vfs.VfsListener { events ->
+                    env.languageServers.filesChanged(events)
+                })
+            }
+        }
         openJob?.start()
     }
 }
@@ -5727,7 +6962,22 @@ internal class ActiveEngineXmlResourceHost(private val env: ApplicationEnvironme
         host?.createResourceFile(file, rClass, name)
 }
 
-/** Content roles surfaced in the project tree (code + resources + assets + AIDL); see [IdeServices.treeRoots]. */
+/**
+ * Whether a content root with [role] shows in the project tree: the built-in code, resource, asset and AIDL
+ * roles, and every role a plugin defined. A plugin's role is the layout of a language the core knows nothing
+ * about (a Dart package, a Python package root), and hiding it left such a module looking empty in the
+ * Project view. The built-ins left out (`jni-libs`, `excluded`) stay out.
+ */
+private fun surfacedInTree(role: ContentRole): Boolean = role in TREE_ROOT_ROLES || role !in ContentRole.entries
+
+/**
+ * The roles the project tree draws as roots: [surfacedInTree] plus `jniLibs`. Prebuilt native libraries are
+ * part of a module the way `assets/` is, and Android Studio's Android view lists them, but they are binaries:
+ * they stay out of [IdeServices.treeRoots], which search and rename walk for text.
+ */
+private fun shownInTree(role: ContentRole): Boolean = surfacedInTree(role) || role == ContentRole.JNI_LIBS
+
+/** The built-in content roles surfaced in the project tree (code + resources + assets + AIDL); see [IdeServices.treeRoots]. */
 private val TREE_ROOT_ROLES = setOf(
     ContentRole.SOURCE,
     ContentRole.GENERATED,
@@ -5752,9 +7002,37 @@ private class IdeAnalysisTarget(
     override fun checkCanceled() = dev.ide.platform.EngineCancellation.checkCanceled()
 }
 
-/** Drives a `suspend` SPI call to completion synchronously (the analyzer never actually suspends). */
+/**
+ * Drives a `suspend` SPI call to completion synchronously. The built-in analyzers never actually suspend, so the
+ * result is there when [startCoroutine] returns; a plugin's provider may (a `withContext`, a channel), and this
+ * then blocks the calling thread until it resumes, wherever that happens, rather than reading a result that is
+ * not there yet.
+ */
 internal fun <T> runSync(block: suspend () -> T): T {
-    var result: Result<T>? = null
-    block.startCoroutine(Continuation(EmptyCoroutineContext) { result = it })
-    return result!!.getOrThrow()
+    val result = java.util.concurrent.atomic.AtomicReference<Result<T>?>(null)
+    val done = java.util.concurrent.CountDownLatch(1)
+    block.startCoroutine(Continuation(EmptyCoroutineContext) { result.set(it); done.countDown() })
+    if (result.get() == null) done.await()
+    return result.get()!!.getOrThrow()
 }
+
+/** Shared by every [IdeServices]: index threads idle out after 30s, so one pool serves every open project. */
+private val sharedIndexDispatcher: CoroutineDispatcher by lazy {
+    BackgroundThreads.pool("ide-index", Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
+        .asCoroutineDispatcher()
+}
+
+/** The 32-bit ART variant: every index-scope task on one thread (see [dev.ide.platform.RuntimeInfo]). */
+private val sharedIndexDispatcher1: CoroutineDispatcher by lazy {
+    BackgroundThreads.single("ide-index").asCoroutineDispatcher()
+}
+
+/** The theme color attributes a layout color picker offers, Material 3 roles first, then the AppCompat ones. */
+private val THEME_COLOR_ATTRS = listOf(
+    "colorPrimary", "colorOnPrimary", "colorPrimaryContainer", "colorOnPrimaryContainer",
+    "colorSecondary", "colorOnSecondary", "colorSecondaryContainer", "colorOnSecondaryContainer",
+    "colorTertiary", "colorOnTertiary", "colorTertiaryContainer", "colorOnTertiaryContainer",
+    "colorSurface", "colorOnSurface", "colorSurfaceVariant", "colorOnSurfaceVariant",
+    "colorSurfaceContainer", "colorSurfaceContainerHigh", "colorOutline", "colorOutlineVariant",
+    "colorError", "colorOnError", "colorAccent", "colorPrimaryDark", "colorControlNormal",
+)

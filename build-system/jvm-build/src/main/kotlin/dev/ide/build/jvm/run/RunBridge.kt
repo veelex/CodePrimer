@@ -47,6 +47,8 @@ internal class RunBridge(
     // A console run propagates lambda failures (no proxyExceptionSink) — unlike a preview, which degrades them.
     private val delegate = ReflectiveBridge(loader)
 
+    override fun defaultMethodHost(host: (iface: Class<*>, target: Any) -> Any?) = delegate.defaultMethodHost(host)
+
     override fun invokeStatic(owner: String, name: String, descriptor: String, args: List<Any?>): Any? {
         if (owner == "java/lang/System" && name == "exit" && descriptor == "(I)V") throw ControlledExit(args[0] as Int)
         // `kotlin.system.exitProcess` is bridged like the rest of `kotlin/`, so its `System.exit` would run as
@@ -84,6 +86,9 @@ internal class RunBridge(
         enforceConstruct(owner, args)
         return explained(owner) { delegate.construct(owner, descriptor, args) }.also { windows.record(it) }
     }
+
+    override fun realElement(value: Any?, elementDescriptor: String): Any? =
+        delegate.realElement(value, elementDescriptor)
 
     // ---- version skew (diagnostics) ----------------------------------------------------------------
 
@@ -183,6 +188,10 @@ internal class RunBridge(
                 Guards.enforce(if (write) GuardCategory.FILE_WRITE else GuardCategory.FILE_READ, detail)
             }
             "java/net/Socket" -> Guards.enforce(GuardCategory.NETWORK, detail)
+            // A dex loader runs what it loads on ART directly, past the interpreter and so past every check here.
+            "dalvik/system/DexClassLoader", "dalvik/system/InMemoryDexClassLoader",
+            "dalvik/system/PathClassLoader", "dalvik/system/BaseDexClassLoader" ->
+                Guards.enforce(GuardCategory.DYNAMIC_CODE, owner.substringAfterLast('/'))
         }
     }
 

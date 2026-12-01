@@ -28,8 +28,9 @@ private class FakePlugin(
     dependsOn: List<String> = emptyList(),
     private val loadOrder: MutableList<String>? = null,
     private val viaFacade: Boolean = false,
+    optionalDependsOn: List<String> = emptyList(),
 ) : Plugin {
-    override val manifest = PluginManifest(id = id, name = id, dependsOn = dependsOn)
+    override val manifest = PluginManifest(id = id, name = id, dependsOn = dependsOn, optionalDependsOn = optionalDependsOn)
     val contribution = "$id-impl"
 
     override fun register(reg: PluginRegistration) {
@@ -54,6 +55,39 @@ class PluginManagerTest {
         )
         assertEquals(listOf("a", "b"), order)
         assertEquals(listOf("a-impl", "b-impl"), reg.extensions(EP))
+    }
+
+    @Test
+    fun `an optional dependency that is present loads first`() {
+        val order = mutableListOf<String>()
+        PluginManager(ExtensionRegistryImpl()).loadAll(
+            listOf(
+                FakePlugin("dart", loadOrder = order, optionalDependsOn = listOf("ndk")),
+                FakePlugin("ndk", loadOrder = order),
+            )
+        )
+        assertEquals(listOf("ndk", "dart"), order)
+    }
+
+    @Test
+    fun `an optional dependency that is missing blocks nothing`() {
+        val order = mutableListOf<String>()
+        PluginManager(ExtensionRegistryImpl()).loadAll(
+            listOf(FakePlugin("dart", loadOrder = order, optionalDependsOn = listOf("ndk")))
+        )
+        assertEquals(listOf("dart"), order)
+    }
+
+    @Test
+    fun `an optional edge that closes a cycle is dropped instead of failing the launch`() {
+        val order = mutableListOf<String>()
+        PluginManager(ExtensionRegistryImpl()).loadAll(
+            listOf(
+                FakePlugin("a", dependsOn = listOf("b"), loadOrder = order),
+                FakePlugin("b", loadOrder = order, optionalDependsOn = listOf("a")),
+            )
+        )
+        assertEquals(listOf("b", "a"), order)
     }
 
     /** Captures the [PluginRegistration.dataDir] a plugin is handed. */
@@ -81,6 +115,33 @@ class PluginManagerTest {
             assertTrue(Files.isDirectory(b.dir))
         } finally {
             root.toFile().deleteRecursively()
+        }
+    }
+
+    private class PrivateDirPlugin(id: String) : Plugin {
+        override val manifest = PluginManifest(id = id, name = id)
+        lateinit var dir: Path
+            private set
+
+        override fun register(reg: PluginRegistration) {
+            dir = reg.privateDataDir
+        }
+    }
+
+    @Test
+    fun `the private data directory is the plugin's own under the private root`() {
+        val data = Files.createTempDirectory("plugin-data-root")
+        val private = Files.createTempDirectory("plugin-private-root")
+        try {
+            val a = PrivateDirPlugin("alpha")
+            val evil = PrivateDirPlugin("../../etc")
+            PluginManager(ExtensionRegistryImpl(), dataRoot = data, privateDataRoot = private).loadAll(listOf(a, evil))
+            assertEquals(private.resolve("alpha"), a.dir)
+            assertTrue(Files.isDirectory(a.dir))
+            assertTrue(evil.dir.normalize().startsWith(private), "must stay under the private root, was ${evil.dir}")
+        } finally {
+            data.toFile().deleteRecursively()
+            private.toFile().deleteRecursively()
         }
     }
 

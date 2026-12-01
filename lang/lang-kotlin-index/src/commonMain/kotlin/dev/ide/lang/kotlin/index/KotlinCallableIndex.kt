@@ -51,7 +51,9 @@ object KotlinCallableIndex : IndexExtension<String, CallableShape> {
     override val id = IndexId("kotlin.callables")
     // Base 9 (v9: + CallableShape.isInfix) + the shared-codec FORMAT (see CallableShapeExternalizer.FORMAT), so a
     // codec format change invalidates this index, kotlin.builtinCallables and kotlin.callables.source together.
-    override val version = 9 + CallableShapeExternalizer.FORMAT
+    // v10: a regular class's member extensions are no longer keyed by receiver (see Decoded.receiverIndexableExtensions).
+    // v11: a facade's callables carry its `@JvmPackageName` Kotlin package, not the .class entry's.
+    override val version = 11 + CallableShapeExternalizer.FORMAT
     override val keyDescriptor: KeyDescriptor<String> = StringKeyDescriptor
     override val valueExternalizer = CallableShapeExternalizer
     override val matching = MatchingMode.PREFIX_ONLY // queried by prefix on a tagged key; no fuzzy
@@ -88,9 +90,12 @@ object KotlinCallableIndex : IndexExtension<String, CallableShape> {
         // (no metadata) yields nothing here (its member shape is the `kotlin.typeShape` index's job). The decode
         // is SHARED with the other kotlin.* binary indexes for this class ([sharedMetadata]).
         val decoded = sharedMetadata(input) ?: return emptyMap()
-        if (decoded.topLevel.isEmpty() && decoded.extensions.isEmpty()) return emptyMap()
+        val extensions = decoded.receiverIndexableExtensions
+        if (decoded.topLevel.isEmpty() && extensions.isEmpty()) return emptyMap()
         val unit = input.unitName?.removeSuffix(".class")
-        val pkg = unit?.substringBeforeLast('/', "")?.replace('/', '.')?.ifEmpty { null }
+        // The Kotlin package, which `@JvmPackageName` can make differ from the .class entry's: the stdlib's
+        // `AutoCloseable.use` compiles into `kotlin/jdk7/AutoCloseableKt` but is `kotlin.use` to an import.
+        val pkg = decoded.jvmPackageName ?: unit?.substringBeforeLast('/', "")?.replace('/', '.')?.ifEmpty { null }
         // The .class entry IS the JVM facade these callables compile into (a multi-file part overrides it via
         // the decoded's facadeClassFqn / the symbol's declaringClassFqn) — what the interpreter reflects into.
         val facade = unit?.replace('/', '.')
@@ -99,7 +104,7 @@ object KotlinCallableIndex : IndexExtension<String, CallableShape> {
             if (s.inaccessibleFromAnotherModule()) return@forEach
             out.getOrPut(topKey(s.name)) { ArrayList() }.add(CallableShape.from(s, pkg, facade))
         }
-        decoded.extensions.forEach { s ->
+        extensions.forEach { s ->
             if (s.inaccessibleFromAnotherModule()) return@forEach
             val recv = s.receiverTypeFqn ?: return@forEach
             val shape = CallableShape.from(s, pkg, facade)
@@ -138,6 +143,9 @@ class CallableShape(
     val isDeprecated: Boolean = false,
     /** Sibling type-param upper bounds (`fun <R, T : R>` → `[null, "R"]`), for `T : R` constraint inference. */
     val typeParamBoundNames: List<String?> = emptyList(),
+    /** The function's `contract { }` in `KotlinContractCodec` text, or null. */
+    val contract: String? = null,
+    val receiverNullable: Boolean = false,
 ) {
     fun toSymbol(ctx: KotlinTypeContext?, origin: SymbolOrigin = BINARY): KotlinSymbol = KotlinSymbol(
         name = name,
@@ -161,6 +169,8 @@ class CallableShape(
         isDeprecated = isDeprecated,
         varargParamIndex = varargParamIndex,
         paramHasDefault = paramHasDefault,
+        contract = contract,
+        receiverNullable = receiverNullable,
     )
 
     companion object {
@@ -188,6 +198,8 @@ class CallableShape(
             s.paramHasDefault,
             s.isDeprecated,
             s.typeParamBoundNames,
+            s.contract,
+            s.receiverNullable,
         )
     }
 }
@@ -201,7 +213,7 @@ object CallableShapeExternalizer : Externalizer<CallableShape> {
      * no sharing index can be left reading a stale segment with the new format. Starts at 0 (each index's base
      * already encodes today's format; increment FORMAT for future changes, and only ever increase it).
      */
-    const val FORMAT = 0
+    const val FORMAT = 1 // 1: CallableShape.contract, receiverNullable
 
     override fun write(out: DataWriter, value: CallableShape) {
         out.writeUTF(value.name)
@@ -232,6 +244,8 @@ object CallableShapeExternalizer : Externalizer<CallableShape> {
         }
         out.writeBoolean(value.isDeprecated)
         out.writeInt(value.typeParamBoundNames.size); value.typeParamBoundNames.forEach { out.writeUTF(it ?: "") }
+        out.writeUTF(value.contract ?: "")
+        out.writeBoolean(value.receiverNullable)
     }
 
     override fun read(inp: DataReader): CallableShape {
@@ -255,6 +269,8 @@ object CallableShapeExternalizer : Externalizer<CallableShape> {
         val paramHasDefault = List(inp.readInt()) { inp.readBoolean() }
         val isDeprecated = inp.readBoolean()
         val boundNames = List(inp.readInt()) { inp.readUTF().ifEmpty { null } }
+        val contract = inp.readUTF().ifEmpty { null }
+        val receiverNullable = inp.readBoolean()
         return CallableShape(
             name,
             kind,
@@ -276,6 +292,8 @@ object CallableShapeExternalizer : Externalizer<CallableShape> {
             paramHasDefault,
             isDeprecated,
             boundNames,
+            contract,
+            receiverNullable,
         )
     }
 

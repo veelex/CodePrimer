@@ -44,6 +44,17 @@ class AndroidDeviceTools(
     /** Whether app-log forwarding is enabled (the "Forward app logs" setting; read per build so a toggle
      *  applies on the next build). Default on. Only consulted when [appLogRuntimeJar] is present. */
     val appLogEnabled: () -> Boolean = { true },
+    /** Where debug builds download pre-dexed libraries from (read per build); null turns the download off. */
+    val dexPackUrl: () -> String? = { dev.ide.android.support.pack.LibraryPack.DEFAULT_BASE_URL },
+    /** The app's pre-dexed copies of the jars it adds to user apps itself, by name (`kotlin-stdlib`,
+     *  `applog-runtime`): each a zip of D8's merged `classes*.dex`. See [dev.ide.android.support.pack.BundledDex]. */
+    val predexedJars: Map<String, java.nio.file.Path> = emptyMap(),
+    /** Where this install's own debug keystore lives (made on first use, app-private). Null keeps every debug
+     *  build on the shared [debugKeystore]. See [dev.ide.core.services.DeviceDebugSigning]. */
+    val userDebugKeystore: Path? = null,
+    /** SHA-256 (hex) of the certificate an installed app is signed with, or null when it is not installed or
+     *  not visible to this app. Lets an app first installed with the shared key keep updating with it. */
+    val installedSignerSha256: (packageName: String) -> String? = { null },
 )
 
 /**
@@ -68,6 +79,14 @@ interface ApkInstaller {
     /** [installAndLaunch] onto the target with id [target], or wherever the installer chooses when null. */
     suspend fun installAndLaunch(apk: Path, packageName: String, target: String?, log: (String) -> Unit): Boolean =
         installAndLaunch(apk, packageName, log)
+
+    /**
+     * [installAndLaunch] with [extras] on the launch intent (String, Int, Long or Boolean values), for a Run a
+     * plugin joins ([dev.ide.build.AndroidRunParticipant]). An installer that cannot pass extras launches without.
+     */
+    suspend fun installAndLaunch(
+        apk: Path, packageName: String, target: String?, extras: Map<String, Any>, log: (String) -> Unit,
+    ): Boolean = installAndLaunch(apk, packageName, target, log)
 
     /** Whether [runInstrumentation] works here: it needs a device the IDE drives from outside (adb). */
     val runsInstrumentation: Boolean get() = false

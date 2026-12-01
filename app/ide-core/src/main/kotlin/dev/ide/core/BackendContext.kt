@@ -42,6 +42,10 @@ internal interface BackendContext {
      *  build-notification permission action, which is meaningless where builds are always in-process. */
     val separateProcessBuildsSupported: Boolean
 
+    /** Whether this host reminds someone who stopped using the app (it registered a `RETURN_NUDGE_HOST`).
+     *  Gates the switch for it on the Privacy page. */
+    val returnRemindersSupported: Boolean get() = false
+
     /** The single serialized worker the editor's language calls run on. */
     val engineDispatcher: CoroutineDispatcher
 
@@ -52,7 +56,8 @@ internal interface BackendContext {
     suspend fun <T> interactive(op: String = "", block: suspend () -> T): T
 
     /** Background editor lane (analysis/hints/semantic/folding): preempts preview, preempted by interactive.
-     *  The block may suspend (a provider may do out-of-process work off the worker). [op] labels the crash
+     *  A preempted call does NOT fail: it waits for the interactive work to finish and runs again, so callers
+     *  see either the result or their own cancellation. The block may suspend (a provider may do out-of-process work off the worker). [op] labels the crash
      *  breadcrumb — pass a distinct value per sub-op so a native death is not attributed to the whole lane. */
     suspend fun <T> background(op: String = "", block: suspend () -> T): T
 
@@ -77,6 +82,11 @@ internal interface BackendContext {
     /** Make [next] the active engine: swap it in, bump [projectEpoch], close the old one (lifecycle-owned by
      *  the aggregator). Called by the project service's open/create. */
     fun swapEngine(next: IdeServices)
+
+    /** The plugins that were running when the open project was opened, each with its load generation
+     *  ([ApplicationEnvironment.pluginLoadGeneration]): one running now that is not in here, or is a later load,
+     *  arrived since, and the project takes it up only when it is opened again. */
+    val pluginsAtOpen: Map<String, Int> get() = emptyMap()
 
     /** Close the active engine and leave no project open ([projectEpoch] back to 0). Called before the
      *  loaded project is deleted, so nothing it runs writes into the folder being removed. */
@@ -108,6 +118,8 @@ internal interface BackendContext {
     fun analyticsAvailable(): Boolean
     fun analyticsConsent(): Boolean?
     fun setAnalyticsConsent(granted: Boolean)
+    fun analyticsNeedsAsking(): Boolean
+    fun countFeature(feature: String)
 
     /** Record an editor-latency sample (completion/analysis) into the aggregated perf sampler (flushed by the
      *  aggregator on close). */

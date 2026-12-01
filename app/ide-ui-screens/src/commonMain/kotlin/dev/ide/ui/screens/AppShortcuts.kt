@@ -1,5 +1,6 @@
 package dev.ide.ui.screens
 
+import dev.ide.ui.itemsIndexedKeyed
 import dev.ide.ui.generated.resources.tests_none_in_file
 import dev.ide.ui.backend.TestOutput
 import androidx.compose.animation.AnimatedVisibility
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -145,7 +145,7 @@ internal fun BoxScope.AppShortcutsHost(
         if (item == null) return
         val open = state.openFiles.indexOfFirst { it.path == item.path }
         when {
-            open >= 0 -> { state.activeIndex = open; focusEditor() }
+            open >= 0 -> { state.selectTab(open); focusEditor() }
             item.path.startsWith(LIBRARY_PREFIX) -> state.openLibrary(item.path)
             // Focus once the tab exists: its editor only answers a focus request made after it appears.
             else -> scope.launch { state.openSuspend(item.path, item.name); focusEditor() }
@@ -233,10 +233,12 @@ internal fun BoxScope.AppShortcutsHost(
                     val n = id.removePrefix(AppCommands.GO_TO_TAB_PREFIX).toIntOrNull() ?: return@Runner false
                     val index = if (n == 9) state.openFiles.lastIndex else n - 1
                     if (index !in state.openFiles.indices) return@Runner false
-                    state.activeIndex = index
+                    state.selectTab(index)
                     focusEditor()
                 }
 
+                id == AppCommands.NAVIGATE_BACK -> return@Runner state.navigateBack()
+                id == AppCommands.NAVIGATE_FORWARD -> return@Runner state.navigateForward()
                 id == AppCommands.SEARCH_EVERYWHERE -> openPalette(null)
                 id == AppCommands.GO_TO_FILE -> openPalette("Files")
                 id == AppCommands.GO_TO_CLASS -> openPalette("Symbols")
@@ -437,7 +439,7 @@ private fun FileSwitcher(state: FileSwitcherState, onPick: (Int) -> Unit, onDism
                 )
             }
             LazyColumn(Modifier.fillMaxWidth().heightInRows(items.size), state = list) {
-                itemsIndexed(items, key = { _, it -> it.path }) { index, item ->
+                itemsIndexedKeyed(items, key = { _, it -> it.path }) { index, item ->
                     SwitcherRow(item, selected = index == state.selected, onClick = { onPick(index) })
                 }
             }

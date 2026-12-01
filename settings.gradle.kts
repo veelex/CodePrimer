@@ -12,6 +12,28 @@ pluginManagement {
 }
 plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+    // Build-wide AGP settings; used here only for how R8 runs (below). Same version as AGP in libs.versions.toml.
+    id("com.android.settings") version "9.2.1"
+}
+
+// R8 runs in its own JVM with its own heap, so the Gradle daemon keeps its 3 GB (gradle.properties) and the
+// extra memory exists only while a minified build shrinks. 5 GB held R8 with the toolchain outside its
+// input (dev.ide.toolchain-split: measured 154s, 11% of it GC, peak 4.7 GB); that split is off since
+// 3.48.2 (see app/ide-android/build.gradle.kts), so R8 reads the whole app again and gets 9 GB. The root build script turns
+// horizontal class merging off with a system property of the daemon, which a separate JVM never sees, so
+// it is passed again here.
+android {
+    execution {
+        profiles {
+            create("isolatedR8") {
+                r8 {
+                    runInSeparateProcess = true
+                    jvmOptions += listOf("-Xmx9g", "-Dcom.android.tools.r8.disableHorizontalClassMerging=true")
+                }
+            }
+        }
+        defaultProfile = "isolatedR8"
+    }
 }
 
 dependencyResolutionManagement {
@@ -96,6 +118,8 @@ include(
     ":lang-jdt",
     ":lang-java", // IntelliJ-PSI Java LanguageBackend: IntelliJ Java parser + native resolution/inference (replaces lang-jdt in the editor)
     ":lang-xml",
+    ":lsp-api", // the SPI a plugin declares a Language Server Protocol server through (published)
+    ":lsp-client", // the host's LSP client: turns each declared server into the IDE's own language features
     ":lang-kotlin-index", // pure, compiler-free Kotlin symbol/index layer shared by the Kotlin editor backend
     ":kotlin-compiler-deps", // the ONE unshaded Kotlin compiler + IntelliJ platform dependency set (no embeddable)
     ":intellij-psi-host", // the ONE shared IntelliJ platform env both lang-kotlin + lang-xml parse against
@@ -130,6 +154,7 @@ include(
     ":agent-mcp",   // Model Context Protocol server: exposes the agent's tools over stdio JSON-RPC to external clients
     ":layout-preview-api",  // owned XML-layout preview: render contracts (RCanvas/RenderNode/Renderer), android-free
     ":layout-preview-impl", // the preview engine: resource value resolver, inflater, built-in renderers, ASM bridge remapper
+    ":android-layout-api", // plugin-facing layout SPI (in-tree, unpublished): render image + view tree, layout model, attribute catalog
     // The platform-free core of the SPI: the symbol model, the DOM, VirtualFile and ContentHash.
     // Multiplatform, because a model that cannot be named from common code cannot be built there.
     ":model-api",
@@ -182,7 +207,13 @@ if (System.getenv("CI_CORE_ONLY") != "true") {
         ":ide-ui",
         ":agent-ui", // the AI agent's Compose UI as a self-contained plugin module (chat panel + provider sheet + permission overlay)
         ":vcs-ui", // the version-control Compose UI as a self-contained plugin module (Git panel, branches, history, sign-in, clone)
+        ":layout-editor", // the Android layout editor: a built-in plugin written against the plugin SPI only (engine + UI facet)
         ":ide-core",
+        // The backend as the iOS app runs it: inside the JVM that app embeds, reached over a byte channel.
+        ":ide-embedded",
+        // Real Android views off-device: layoutlib driven on a plain JVM (the desktop's, or the one embedded on
+        // iOS). Only :ide-embedded uses it, and its tests render through :ide-core, so it is a shell module too.
+        ":realview-layoutlib",
         // JDK/ART compatibility jars the APK dexes but nothing compiles against (relocated ecj + Eclipse
         // runtime, javax.xml.stream / javax.swing / javax.management / javax.lang.model surface, jdk.jfr
         // shims). Consumed only by :ide-android, and it needs the Android SDK to compile the shims against
@@ -191,9 +222,14 @@ if (System.getenv("CI_CORE_ONLY") != "true") {
         // script for why that is worth a module.
         ":art-compat",
         ":ide-android",
-        // A plugin packaged as its own app, built here so it cannot drift from the SPI it compiles against.
+        // Black-box feature tests against the shipping (R8) build of :ide-android, driven from their own
+        // process through UI Automator: they link nothing of the app's, so they need no keep rules.
+        ":ide-android-e2e",
+        // Example plugins packaged as their own apps, built here so the SPI cannot drift from what they compile
+        // against. The NDK, Dart, Swift and C# plugins live in their own repositories
+        // (tyron12233/codeassist-<name>-plugin) and compile against the SPI JitPack builds from a release tag.
         ":samples:hello-plugin",
-        ":samples:ndk-plugin",
+        ":samples:lsp-plugin",
     )
 }
 
@@ -218,7 +254,7 @@ val layers = mapOf(
     "lang" to listOf(
         "kotlin-classfile",
         "language-api", "index-api", "index-impl", "analysis-api", "analysis-impl",
-        "lang-jdt", "lang-java", "lang-kotlin", "lang-kotlin-index", "lang-ksp", "lang-xml",
+        "lang-jdt", "lang-java", "lang-kotlin", "lang-kotlin-index", "lang-ksp", "lang-xml", "lsp-api", "lsp-client",
         "kotlin-compiler-deps", "intellij-psi-host", "decompiler", "block-api", "block-impl",
     ),
     // The build system. Named `build-system` rather than `build` because `build/` is the root
@@ -231,7 +267,7 @@ val layers = mapOf(
     // preview, and the ART compatibility shims.
     "android" to listOf(
         "android-support", "android-sdk-metadata", "art-compat",
-        "layout-preview-api", "layout-preview-impl", "applog-runtime",
+        "layout-preview-api", "layout-preview-impl", "realview-layoutlib", "applog-runtime", "android-layout-api", "layout-editor",
     ),
     // Cross-cutting services, each an api/impl pair (plus its own Compose UI where it has one):
     // dependency resolution, version control, the Projects Store, analytics, the AI agent.
@@ -245,8 +281,8 @@ val layers = mapOf(
     // The IDE itself: the Compose UI, its backend port, and the desktop/Android/iOS shells.
     "app" to listOf(
         "ide-ui-api", "ide-ui-resources", "ide-ui-core", "ide-ui-components", "ide-ui-editor",
-        "ide-ui-screens", "ide-ui-testing", "ide-ui", "model-bridge", "ide-core",
-        "ide-android",
+        "ide-ui-screens", "ide-ui-testing", "ide-ui", "model-bridge", "ide-core", "ide-embedded",
+        "ide-android", "ide-android-e2e",
     ),
     // Test-only harnesses, consumed via testImplementation.
     "tools" to listOf("test-support", "bench-support"),

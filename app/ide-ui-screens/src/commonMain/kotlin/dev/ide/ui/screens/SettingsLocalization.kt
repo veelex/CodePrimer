@@ -1,5 +1,6 @@
 package dev.ide.ui.screens
 
+import dev.ide.ui.LocalBackendText
 import androidx.compose.runtime.Composable
 import dev.ide.ui.backend.UiSettingControl
 import dev.ide.ui.backend.UiSettingsPage
@@ -13,8 +14,9 @@ import org.jetbrains.compose.resources.stringResource
  * is the pure-JVM engine and can't reach Compose resources. Rather than translate there, the UI maps a built-in
  * page id / control key to a string resource here and resolves it at render time.
  *
- * The overlay is an OVERRIDE: where a resource exists it wins, otherwise the backend-supplied string is used
- * verbatim. That keeps plugin-contributed pages working (unknown ids fall through), and lets the device-specific
+ * The overlay is an OVERRIDE: where a resource exists it wins, otherwise the backend-supplied string goes through
+ * the backend text table ([LocalBackendText]), which covers the pages and controls with no resource of their own
+ * (the Keymap, AI and Version Control pages, every description), and is used verbatim when that has none either. That keeps plugin-contributed pages working (unknown ids fall through), and lets the device-specific
  * Build Runtime descriptions (they interpolate this device's heap sizes) stay backend-authored while their
  * static titles/options still localize.
  *
@@ -36,6 +38,7 @@ private val PAGE_TITLE: Map<String, StringResource> = mapOf(
 // Control title, keyed "pageId.controlKey".
 private val CONTROL_TITLE: Map<String, StringResource> = mapOf(
     "appearance.themeMode" to Res.string.set_appearance_theme,
+    "appearance.language" to Res.string.set_appearance_language,
     "appearance.accent" to Res.string.set_appearance_accent,
     "editor.fontScale" to Res.string.set_editor_font_size,
     "editor.codeFont" to Res.string.set_editor_code_font,
@@ -46,9 +49,13 @@ private val CONTROL_TITLE: Map<String, StringResource> = mapOf(
     "editor.wordWrap" to Res.string.set_editor_wrap,
     "editor.wrapIndent" to Res.string.set_editor_wrap_indent,
     "editor.horizontalScrollbar" to Res.string.set_editor_hscrollbar,
+    "editor.scrollGutter" to Res.string.set_editor_scroll_gutter,
     "editor.twoAxisScroll" to Res.string.set_editor_two_axis,
     "editor.pinchZoom" to Res.string.set_editor_pinch,
+    "editor.volumeKeysMoveCaret" to Res.string.set_editor_volume_keys,
+    "editor.inlineBlame" to Res.string.set_editor_inline_blame,
     "editor.softKeyboardSuggestions" to Res.string.set_editor_kbd_suggest,
+    "editor.symbolBar" to Res.string.set_editor_symbol_bar,
     "editor.closeUnsaved" to Res.string.set_editor_close_unsaved,
     "completion.autoPopup" to Res.string.set_completion_auto,
     "completion.postfixTemplates" to Res.string.set_completion_postfix,
@@ -71,6 +78,7 @@ private val CONTROL_TITLE: Map<String, StringResource> = mapOf(
     "buildRuntime.dexMergeBatch" to Res.string.set_br_dexbatch,
     "buildRuntime.dexForkConcurrency" to Res.string.set_br_dexfork,
     "privacy.analytics" to Res.string.set_privacy_analytics,
+    "privacy.returnReminders" to Res.string.set_privacy_reminders,
     "privacy.clearCaches" to Res.string.set_privacy_clear,
     "privacy.viewLogs" to Res.string.set_privacy_logs,
     "privacy.backup" to Res.string.set_privacy_backup,
@@ -80,6 +88,7 @@ private val CONTROL_TITLE: Map<String, StringResource> = mapOf(
 // descriptions are intentionally absent so they fall back to the backend-authored, interpolated text).
 private val CONTROL_DESC: Map<String, StringResource> = mapOf(
     "appearance.themeMode" to Res.string.set_appearance_theme_desc,
+    "appearance.language" to Res.string.set_appearance_language_desc,
     "appearance.accent" to Res.string.set_appearance_accent_desc,
     "editor.fontLigatures" to Res.string.set_editor_ligatures_desc,
     "editor.inlayHints" to Res.string.set_editor_inlay_desc,
@@ -88,9 +97,13 @@ private val CONTROL_DESC: Map<String, StringResource> = mapOf(
     "editor.wordWrap" to Res.string.set_editor_wrap_desc,
     "editor.wrapIndent" to Res.string.set_editor_wrap_indent_desc,
     "editor.horizontalScrollbar" to Res.string.set_editor_hscrollbar_desc,
+    "editor.scrollGutter" to Res.string.set_editor_scroll_gutter_desc,
     "editor.twoAxisScroll" to Res.string.set_editor_two_axis_desc,
     "editor.pinchZoom" to Res.string.set_editor_pinch_desc,
+    "editor.volumeKeysMoveCaret" to Res.string.set_editor_volume_keys_desc,
+    "editor.inlineBlame" to Res.string.set_editor_inline_blame_desc,
     "editor.softKeyboardSuggestions" to Res.string.set_editor_kbd_suggest_desc,
+    "editor.symbolBar" to Res.string.set_editor_symbol_bar_desc,
     "editor.closeUnsaved" to Res.string.set_editor_close_unsaved_desc,
     "completion.autoPopup" to Res.string.set_completion_auto_desc,
     "completion.postfixTemplates" to Res.string.set_completion_postfix_desc,
@@ -108,6 +121,7 @@ private val CONTROL_DESC: Map<String, StringResource> = mapOf(
     "buildRuntime.buildNotifications" to Res.string.set_br_notif_desc,
     "buildRuntime.dexMergeBatch" to Res.string.set_br_dexbatch_desc,
     "privacy.analytics" to Res.string.set_privacy_analytics_desc,
+    "privacy.returnReminders" to Res.string.set_privacy_reminders_desc,
     "privacy.clearCaches" to Res.string.set_privacy_clear_desc,
     "privacy.viewLogs" to Res.string.set_privacy_logs_desc,
     "privacy.backup" to Res.string.set_privacy_backup_desc,
@@ -118,6 +132,7 @@ private val OPTION_LABEL: Map<String, StringResource> = mapOf(
     "appearance.themeMode.light" to Res.string.set_appearance_theme_light,
     "appearance.themeMode.dark" to Res.string.set_appearance_theme_dark,
     "appearance.themeMode.system" to Res.string.set_appearance_theme_system,
+    "appearance.language.system" to Res.string.set_appearance_language_system,
     "appearance.accent.violet" to Res.string.set_appearance_accent_violet,
     "appearance.accent.teal" to Res.string.set_appearance_accent_teal,
     "appearance.accent.orange" to Res.string.set_appearance_accent_orange,
@@ -159,34 +174,34 @@ private val UNIT_WORD: Map<String, StringResource> = mapOf(
 /** The localized page title for a built-in page; the backend title for a plugin page. */
 @Composable
 fun localizedPageTitle(page: UiSettingsPage): String =
-    PAGE_TITLE[page.id]?.let { stringResource(it) } ?: page.title
+    PAGE_TITLE[page.id]?.let { stringResource(it) } ?: LocalBackendText.current.tr(page.title)
 
 /** The localized control title, falling back to the backend-supplied title. */
 @Composable
 fun localizedControlTitle(pageId: String, c: UiSettingControl): String =
-    CONTROL_TITLE["$pageId.${c.key}"]?.let { stringResource(it) } ?: c.title
+    CONTROL_TITLE["$pageId.${c.key}"]?.let { stringResource(it) } ?: LocalBackendText.current.tr(c.title)
 
 /** The localized control description, falling back to the backend-supplied description (may be null). */
 @Composable
 fun localizedControlDescription(pageId: String, c: UiSettingControl): String? =
-    CONTROL_DESC["$pageId.${c.key}"]?.let { stringResource(it) } ?: c.description
+    CONTROL_DESC["$pageId.${c.key}"]?.let { stringResource(it) } ?: LocalBackendText.current.trOrNull(c.description)
 
 /** The localized label for one choice option, falling back to the backend-supplied label. */
 @Composable
 fun localizedOptionLabel(pageId: String, key: String, option: UiSettingControl.Choice.Option): String =
-    OPTION_LABEL["$pageId.$key.${option.value}"]?.let { stringResource(it) } ?: option.label
+    OPTION_LABEL["$pageId.$key.${option.value}"]?.let { stringResource(it) } ?: LocalBackendText.current.tr(option.label)
 
 /** The localized action button label, falling back to the backend-supplied label. */
 @Composable
 fun localizedActionButton(pageId: String, c: UiSettingControl.Action): String =
-    ACTION_BUTTON["$pageId.${c.key}"]?.let { stringResource(it) } ?: c.buttonLabel
+    ACTION_BUTTON["$pageId.${c.key}"]?.let { stringResource(it) } ?: LocalBackendText.current.tr(c.buttonLabel)
 
 /** The localized group sub-heading, falling back to the raw group name (null stays null). */
 @Composable
 fun localizedGroup(group: String?): String? =
-    group?.let { GROUP_TITLE[it]?.let { r -> stringResource(r) } ?: it }
+    group?.let { GROUP_TITLE[it]?.let { r -> stringResource(r) } ?: LocalBackendText.current.tr(it) }
 
 /** The localized slider unit, falling back to the raw unit (symbol units pass through; null stays null). */
 @Composable
 fun localizedUnit(unit: String?): String? =
-    unit?.let { UNIT_WORD[it]?.let { r -> stringResource(r) } ?: it }
+    unit?.let { UNIT_WORD[it]?.let { r -> stringResource(r) } ?: LocalBackendText.current.tr(it) }

@@ -1,5 +1,16 @@
 package dev.ide.ui.screens
 
+import androidx.compose.ui.graphics.Color
+import org.jetbrains.compose.resources.pluralStringResource
+import dev.ide.ui.backend.UiListingState
+import dev.ide.ui.generated.resources.moderation_report_publisher
+import dev.ide.ui.generated.resources.moderation_item_archived
+import dev.ide.ui.generated.resources.moderation_item_held
+import dev.ide.ui.generated.resources.moderation_item_removed
+import dev.ide.ui.generated.resources.mod_ban
+import dev.ide.ui.generated.resources.mod_unban
+import dev.ide.ui.generated.resources.mod_open_reports
+import dev.ide.ui.distinctKeys
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,9 +28,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
+import dev.ide.ui.dialog.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,6 +60,11 @@ import dev.ide.ui.components.Eyebrow
 import dev.ide.ui.components.LinearProgressIndicator
 import dev.ide.ui.components.PillChip
 import dev.ide.ui.generated.resources.Res
+import dev.ide.ui.generated.resources.learn_hidden_label
+import dev.ide.ui.generated.resources.learn_hide
+import dev.ide.ui.generated.resources.learn_keep
+import dev.ide.ui.generated.resources.learn_reports_n
+import dev.ide.ui.generated.resources.learn_reports_title
 import dev.ide.ui.generated.resources.*
 import dev.ide.ui.icons.CaSymbols
 import dev.ide.ui.itemsKeyed
@@ -91,12 +106,15 @@ fun ModerationScreen(
     var epoch by remember { mutableStateOf(0) }
     var queue by remember { mutableStateOf(UiModerationQueue(loading = true)) }
     var reports by remember { mutableStateOf<List<UiReportedContent>>(emptyList()) }
+    var learnReports by remember { mutableStateOf<List<dev.ide.ui.backend.UiLearnReport>>(emptyList()) }
     // What the last decision said. Kept as the backend wrote it: "was already approved" is what a second
     // moderator sees, and paraphrasing it would lose the only part that explains anything.
     var notice by remember { mutableStateOf<String?>(null) }
     // The submission a Reject tap is composing a note for. A dialog rather than an inline field because
     // the note is the whole of what its publisher receives, and it should be written deliberately.
     var rejecting by remember { mutableStateOf<UiPendingSubmission?>(null) }
+    // A publisher about to be banned from the report queue, waiting for the moderator to confirm.
+    var banning by remember { mutableStateOf<UiReportedContent?>(null) }
     // Set when an approval needs the one question the engine cannot answer for itself.
     var iconQuestion by remember { mutableStateOf<UiPendingSubmission?>(null) }
     var working by remember { mutableStateOf(false) }
@@ -112,6 +130,7 @@ fun ModerationScreen(
         queue = runCatching { backend.store.reviewQueue() }
             .getOrElse { UiModerationQueue(error = it.message ?: "The review queue could not be read") }
         reports = runCatching { backend.store.openReports() }.getOrDefault(emptyList())
+        learnReports = runCatching { backend.learn.reportQueue() }.getOrNull().orEmpty()
     }
 
     /** Run a decision, show whatever it said, and reload either way: the queue moved regardless. */
@@ -137,7 +156,7 @@ fun ModerationScreen(
                 return@Column
             }
             Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
-                ModerationTabs(tab, queue.pendingCount, reports.size) { tab = it }
+                ModerationTabs(tab, queue.pendingCount, reports.size, learnReports.size) { tab = it }
                 if (queue.loading || working) LinearProgressIndicator(Modifier.fillMaxWidth())
                 notice?.let { Notice(it) { notice = null } }
 
@@ -173,9 +192,32 @@ fun ModerationScreen(
                         onResolve = { report, actioned ->
                             decide { backend.store.resolveReport(report.reportId, actioned) }
                         },
+                        onOpenPublisher = onOpenPublisher,
+                        onBan = { report, banned ->
+                            val handle = report.publisherHandle ?: return@ReportList
+                            if (banned) banning = report
+                            else decide { backend.store.setPublisherBanned(handle, false) }
+                        },
+                    )
+
+                    ModerationTab.Learn -> LearnReportList(
+                        reports = learnReports,
+                        enabled = !working,
+                        onResolve = { report, hide -> decide { backend.learn.resolveReport(report.id, hide) } },
                     )
                 }
             }
+        }
+    }
+
+    banning?.let { report ->
+        val handle = report.publisherHandle
+        ConfirmBanDialog(
+            name = report.publisherName ?: handle.orEmpty(),
+            onDismiss = { banning = null },
+        ) {
+            banning = null
+            if (handle != null) decide { backend.store.setPublisherBanned(handle, true) }
         }
     }
 
@@ -240,13 +282,14 @@ private fun NotAModerator() {
     }
 }
 
-private enum class ModerationTab { Queue, Reports }
+private enum class ModerationTab { Queue, Reports, Learn }
 
 @Composable
 private fun ModerationTabs(
     selected: ModerationTab,
     waiting: Int,
     reports: Int,
+    learnReports: Int,
     onSelect: (ModerationTab) -> Unit,
 ) {
     LazyRow(
@@ -257,10 +300,15 @@ private fun ModerationTabs(
         itemsKeyed(ModerationTab.entries, key = { it.name }) { t ->
             // The count is in the label rather than on a badge: a moderator opening this wants to know
             // whether there is anything to do before deciding which tab to be on.
-            val count = if (t == ModerationTab.Queue) waiting else reports
+            val count = when (t) {
+                ModerationTab.Queue -> waiting
+                ModerationTab.Reports -> reports
+                ModerationTab.Learn -> learnReports
+            }
             val label = when (t) {
                 ModerationTab.Queue -> stringResource(Res.string.moderation_tab_queue)
                 ModerationTab.Reports -> stringResource(Res.string.moderation_tab_reports)
+                ModerationTab.Learn -> stringResource(Res.string.learn_reports_title)
             }
             PillChip(
                 label = if (count > 0) "$label ($count)" else label,
@@ -317,7 +365,7 @@ private fun QueueList(
         }
         return
     }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 32.dp)) { distinctKeys {
         if (queue.pending.isEmpty() && !queue.loading) {
             item("clear") {
                 Column(
@@ -357,7 +405,7 @@ private fun QueueList(
                 DecidedRow(submission)
             }
         }
-    }
+    } }
 }
 
 /**
@@ -615,6 +663,8 @@ private fun ReportList(
     onOpenItem: (String) -> Unit,
     onHide: (UiReportedContent, Boolean) -> Unit,
     onResolve: (UiReportedContent, Boolean) -> Unit,
+    onOpenPublisher: ((String) -> Unit)? = null,
+    onBan: (UiReportedContent, Boolean) -> Unit = { _, _ -> },
 ) {
     val c = MaterialTheme.colorScheme
     if (reports.isEmpty()) {
@@ -643,14 +693,20 @@ private fun ReportList(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                report.itemTitle ?: report.itemSlug.orEmpty(),
+                                if (report.isPublisherReport) {
+                                    report.publisherName ?: report.publisherHandle.orEmpty()
+                                } else {
+                                    report.itemTitle ?: report.itemSlug.orEmpty()
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = c.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                if (report.isItemReport) {
+                                if (report.isPublisherReport) {
+                                    stringResource(Res.string.moderation_report_publisher)
+                                } else if (report.isItemReport) {
                                     stringResource(Res.string.moderation_report_project)
                                 } else {
                                     stringResource(Res.string.moderation_report_review)
@@ -664,6 +720,24 @@ private fun ReportList(
                     if (report.reviewHidden) {
                         Spacer(Modifier.height(6.dp))
                         Chip(stringResource(Res.string.moderation_already_hidden))
+                    }
+                    // Where the project stands, and how many people flagged it: a held or archived one has
+                    // already left the listings, and three reports read differently from one.
+                    val stateLabel = when (report.itemState) {
+                        UiListingState.ARCHIVED -> stringResource(Res.string.moderation_item_archived)
+                        UiListingState.HELD_FOR_REPORTS -> stringResource(Res.string.moderation_item_held)
+                        UiListingState.REMOVED -> stringResource(Res.string.moderation_item_removed)
+                        else -> null
+                    }
+                    if (stateLabel != null || (report.isItemReport && report.itemOpenReports > 1) || report.publisherBanned) {
+                        Spacer(Modifier.height(6.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            stateLabel?.let { Chip(it) }
+                            if (report.isItemReport && report.itemOpenReports > 1) {
+                                Chip(pluralStringResource(Res.plurals.mod_open_reports, report.itemOpenReports, report.itemOpenReports))
+                            }
+                            if (report.publisherBanned) Chip(stringResource(Res.string.moderation_flag_banned))
+                        }
                     }
                     report.reviewText?.takeIf { it.isNotBlank() }?.let {
                         Spacer(Modifier.height(10.dp))
@@ -689,6 +763,22 @@ private fun ReportList(
                         report.itemSlug?.let { slug ->
                             TextButton(onClick = { onOpenItem(slug) }) {
                                 Text(stringResource(Res.string.moderation_open_listing))
+                            }
+                        }
+                        // A publisher report: their page (none while banned), and the ban itself.
+                        val handle = report.publisherHandle
+                        if (report.isPublisherReport && handle != null) {
+                            if (!report.publisherBanned && onOpenPublisher != null) {
+                                TextButton(onClick = { onOpenPublisher(handle) }) {
+                                    Text(stringResource(Res.string.moderation_view_publisher))
+                                }
+                            }
+                            TextButton(onClick = { onBan(report, !report.publisherBanned) }, enabled = enabled) {
+                                val name = report.publisherName ?: handle
+                                Text(
+                                    stringResource(if (report.publisherBanned) Res.string.mod_unban else Res.string.mod_ban, name),
+                                    color = if (report.publisherBanned) Color.Unspecified else c.error,
+                                )
                             }
                         }
                         // Only for a review report: an item report has no review to hide, and the action
@@ -778,4 +868,50 @@ private fun moderationSize(bytes: Long): String {
         return "${tenths / 10}.${tenths % 10} MB"
     }
     return "${(bytes / 1024).coerceAtLeast(1)} KB"
+}
+
+/**
+ * Reported Learn content: one card per reported question, answer or solution, with how many reports it has
+ * and why. Three open reports hide an item automatically, so "Keep" is also how an auto-hide is undone.
+ */
+@Composable
+private fun LearnReportList(
+    reports: List<dev.ide.ui.backend.UiLearnReport>,
+    enabled: Boolean,
+    onResolve: (dev.ide.ui.backend.UiLearnReport, hide: Boolean) -> Unit,
+) {
+    val c = MaterialTheme.colorScheme
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 32.dp)) { distinctKeys {
+        if (reports.isEmpty()) {
+            item("clear") {
+                Text(stringResource(Res.string.moderation_reports_none), color = c.onSurfaceVariant, modifier = Modifier.padding(vertical = 24.dp))
+            }
+        }
+        itemsKeyed(reports.size, key = { reports[it].id }) { i ->
+            val r = reports[i]
+            Surface(
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+                color = c.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        listOfNotNull(r.kind, r.reason, stringResource(Res.string.learn_reports_n, r.reports),
+                            if (r.hidden) stringResource(Res.string.learn_hidden_label) else null).joinToString(" · "),
+                        style = MaterialTheme.typography.labelMedium, color = c.primary,
+                    )
+                    Text(r.excerpt, style = MaterialTheme.typography.bodyMedium, maxLines = 6)
+                    r.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant) }
+                    Text(
+                        listOfNotNull(r.lessonTitle, r.authorHandle?.let { "@$it" }).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall, color = c.outline,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { onResolve(r, true) }, enabled = enabled) { Text(stringResource(Res.string.learn_hide)) }
+                        TextButton(onClick = { onResolve(r, false) }, enabled = enabled) { Text(stringResource(Res.string.learn_keep)) }
+                    }
+                }
+            }
+        }
+    } }
 }

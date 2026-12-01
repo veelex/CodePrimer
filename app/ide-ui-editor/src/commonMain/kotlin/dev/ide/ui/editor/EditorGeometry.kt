@@ -12,7 +12,9 @@ import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.geometry.Offset
@@ -61,6 +63,8 @@ internal class EditorGeometry(private val session: EditorSession) {
 
     // ---- per-frame inputs, refreshed by rememberEditorGeometry ----
     var wordWrap: Boolean = false
+    /** The gutter scrolls sideways with the code instead of staying pinned (Settings → Editor). */
+    var gutterScrolls: Boolean by mutableStateOf(false)
     var wrapActive: Boolean = false
     var wrapWidthPx: Int = 0
     var wrapCols: Int = 0
@@ -167,6 +171,15 @@ internal class EditorGeometry(private val session: EditorSession) {
 
     fun textLeft() = gutterWidthPx + metrics.padLeft - hOffset.floatValue
 
+    /** How far the gutter has slid off the left edge: 0 while it is pinned, else the horizontal scroll up to
+     *  the gutter's own width. Reads the scroll, so call it in a draw, layout or gesture, not in composition. */
+    fun gutterShift(): Float =
+        if (gutterScrolls) hOffset.floatValue.coerceIn(0f, gutterWidthPx) else 0f
+
+    /** The x where the gutter ends and the code area begins on screen. [gutterWidthPx] stays the origin the
+     *  text is laid out from; this is the edge to clip and hit-test against. */
+    fun gutterEdge(): Float = gutterWidthPx - gutterShift()
+
     /** line, xInViewport, topInViewport (of the sub-row). */
     fun caretGeometry(offset: Int): Triple<Int, Float, Float> {
         val doc = session.doc
@@ -217,14 +230,14 @@ internal class EditorGeometry(private val session: EditorSession) {
         val doc = session.doc
         val line = lineAtY(pos.y)
         val startsFold = session.foldRegions.any { doc.lineForOffset(it.start) == line }
-        if (startsFold && pos.x >= gutterWidthPx - render.foldStripPx && pos.x < gutterWidthPx) {
+        if (startsFold && pos.x >= gutterEdge() - render.foldStripPx && pos.x < gutterEdge()) {
             return session.toggleFoldAtLine(line)
         }
         val info = session.foldModel.foldStartingAt(line)
         if (info != null && pos.x >= textLeft()) {
             val prefixCols = (info.prefixEnd - doc.lineStart(line)).coerceAtLeast(0)
-            val prefixX = textLeft() + render.compositeLayoutFor(line)
-                .getHorizontalPosition(prefixCols, usePrimaryDirection = true)
+            val composite = render.compositeLayoutFor(line)
+            val prefixX = textLeft() + composite.getHorizontalPosition(composite.clampColumn(prefixCols), usePrimaryDirection = true)
             if (pos.x >= prefixX) return session.toggleFoldAtLine(line)
         }
         return false
@@ -420,14 +433,29 @@ internal fun rememberEditorGeometry(
     }
 
     // ---- bring the caret into view after every edit/caret move ----
-    LaunchedEffect(session.editCount, state.viewport.value) {
+    // While the symbol bar's trackpad floats a cursor, that cursor is what the user is steering, and it can be
+    // past a line's end or between lines where the snapped caret is not: follow it instead.
+    LaunchedEffect(session.editCount, state.viewport.value, session.floatingCaret) {
         if (state.viewport.value == IntSize.Zero) return@LaunchedEffect
         val doc = session.doc
-        val line = doc.lineForOffset(session.selection.end)
+        val floating = session.floatingCaret
+        val line: Int
+        val offsetInLine: Int
+        var beyondText = 0f // a floating cursor's distance past the text it is beside, in px
+        var lineFraction = 0f
+        if (floating != null) {
+            line = kotlin.math.floor(floating.line).toInt().coerceIn(0, doc.lineCount - 1)
+            offsetInLine = floating.column.toInt().coerceAtMost(doc.lineLength(line))
+            beyondText = (floating.column - offsetInLine) * metrics.charWidth
+            lineFraction = floating.line - line
+        } else {
+            line = doc.lineForOffset(session.selection.end)
+            offsetInLine = session.selection.end - doc.lineStart(line)
+        }
         val layout = render.layoutFor(line)
-        val vcol = layout.clampColumn(render.renderCache.rawToVisual(line, session.selection.end - doc.lineStart(line)))
+        val vcol = layout.clampColumn(render.renderCache.rawToVisual(line, offsetInLine))
         val subTop = if (wordWrap) layout.getLineTop(layout.getLineForOffset(vcol)) else 0f
-        val top = metrics.padTop + state.vlayout.topRow(line) * metrics.lineHeight + subTop
+        val top = metrics.padTop + state.vlayout.topRow(line) * metrics.lineHeight + subTop + lineFraction * metrics.lineHeight
         val bottom = top + metrics.lineHeight
         val vh = state.viewport.value.height.toFloat()
         if (top < vOffset.floatValue) vOffset.floatValue = (top - metrics.lineHeight).coerceIn(0f, state.maxV())
@@ -435,10 +463,15 @@ internal fun rememberEditorGeometry(
             (bottom - vh + metrics.lineHeight).coerceIn(0f, state.maxV())
         // Horizontal follow only when not wrapping — a wrapped buffer never scrolls sideways.
         if (!wordWrap) {
-            val caretX = layout.getHorizontalPosition(vcol, usePrimaryDirection = true)
+            val caretX = layout.getHorizontalPosition(vcol, usePrimaryDirection = true) + beyondText
             val textViewW = state.viewport.value.width - gutterWidthPx - metrics.padLeft
             val margin = metrics.charWidth * 3
-            if (caretX < hOffset.floatValue + margin) hOffset.floatValue = (caretX - margin).coerceIn(0f, state.maxH())
+            // A scrolling gutter gives its width back to the code: the caret may sit anywhere right of the
+            // screen's left edge, so following it does not drag the gutter back into view.
+            val leftSlack = if (state.gutterScrolls) gutterWidthPx + metrics.padLeft else 0f
+            if (caretX + leftSlack < hOffset.floatValue + margin) {
+                hOffset.floatValue = (caretX + leftSlack - margin).coerceIn(0f, state.maxH())
+            }
             else if (caretX > hOffset.floatValue + textViewW - margin) {
                 hOffset.floatValue = (caretX - textViewW + margin).coerceIn(0f, state.maxH())
             }

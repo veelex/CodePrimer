@@ -53,7 +53,10 @@ object StoreFeedMapper {
                 recommendations = feed.state.thresholds.recommendations,
             ),
         ),
-        sections = feed.sections.mapNotNull { section -> toUiSection(section, bundledBySlug) },
+        // The feed screen keys each section's lazy items on the section id (`item(section.id)`,
+        // `"head_${section.id}"`), one call per section, so a repeated id is a repeated key across calls: the
+        // per-list key guard cannot see it and the measure pass throws. The first section with an id wins.
+        sections = feed.sections.mapNotNull { section -> toUiSection(section, bundledBySlug) }.distinctBy { it.id },
     )
 
     /**
@@ -208,7 +211,9 @@ object StoreFeedMapper {
             description = description,
             blurb = blurb,
             category = category,
-            iconId = icon ?: local?.iconId ?: "file",
+            // A plugin with no glyph of its own draws the puzzle piece where a glyph is still used (the
+            // detail page's watermark), not the generic file every remote item used to get.
+            iconId = icon ?: local?.iconId ?: if (category.equals("build", ignoreCase = true)) "extension" else "file",
             tags = tags,
             author = author,
             authorHandle = authorHandle,
@@ -235,6 +240,7 @@ object StoreFeedMapper {
             // when it published none of its own, rather than falling back to the abstract code panel.
             screenshots = screenshots.ifEmpty { local?.screenshots.orEmpty() },
             iconPath = iconPath,
+            requiredPlugins = requiredPlugins,
         )
     }
 

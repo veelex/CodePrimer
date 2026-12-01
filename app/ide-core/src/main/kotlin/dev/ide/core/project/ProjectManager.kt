@@ -1,5 +1,6 @@
 package dev.ide.core.project
 
+import dev.ide.platform.ProjectFiles
 import dev.ide.android.support.AndroidFacetCodec
 import dev.ide.android.support.resources.LauncherIcon
 import dev.ide.android.support.tools.KeystoreRegistry
@@ -117,6 +118,13 @@ enum class ImportableKind {
      *  statically into a native workspace, so it opens in compatibility mode. */
     EXTERNAL,
 
+    /**
+     * A folder an importer reads into a model the IDE then owns ([dev.ide.model.sync.ModelOwnership.IDE]): a pub
+     * package or Flutter app. Imported as it is, with no compatibility-or-convert question: there are no build
+     * files to keep in charge, and converting would move a Flutter app's `android/` Gradle files aside.
+     */
+    ADOPTABLE,
+
     /** Neither -- the caller should say so rather than silently doing nothing. */
     NONE,
 }
@@ -162,8 +170,22 @@ class ProjectManager private constructor(
      *  desktop, so the environment loads exactly the IDE's own built-ins. */
     private val pluginSources: List<dev.ide.plugin.external.PluginSource> = emptyList(),
     /** The running IDE's version, checked against an installed plugin's `minHostVersion`. */
-    private val hostVersion: String? = null,
+    /** The app's version name, when the host supplies it (the Android app does). */
+    val hostVersion: String? = null,
+    /** Where plugins' `privateDataDir`s go: the app's PRIVATE storage on a device. Null puts them beside
+     *  `plugin-data` under the home, which is right on a desktop. */
+    pluginPrivateDataRoot: Path? = null,
+    /** Per plugin id, directories it kept data in before it had a `privateDataDir`; see [PluginLeftovers]. */
+    legacyPluginDirs: Map<String, List<Path>> = emptyMap(),
 ) {
+    private val pluginPrivateRoot: Path = pluginPrivateDataRoot ?: homeDir.resolve("plugin-private")
+    private val pluginDataRoot: Path = homeDir.resolve("plugin-data")
+
+    /** The data uninstalled plugins left behind; see [dev.ide.core.plugins.PluginLeftovers]. Declared before
+     *  [env]'s init blocks, which record plugin names into it. */
+    val pluginLeftoverStore: dev.ide.core.plugins.PluginLeftovers =
+        dev.ide.core.plugins.PluginLeftovers(listOf(pluginDataRoot, pluginPrivateRoot), legacyPluginDirs)
+
     private val log = dev.ide.platform.log.Log.logger("ide.projects")
 
     // Declared before anything the constructor runs: [env] below already reads preferences.
@@ -172,6 +194,19 @@ class ProjectManager private constructor(
     /** The last-read prefs and the file identity it was read from; see [cachedPrefs]. Guarded by [prefsLock]. */
     private var prefsCache: Properties? = null
     private var prefsStamp: PrefsStamp? = null
+    /** When [prefsStamp] was last compared with the file ([System.nanoTime]). Guarded by [prefsLock]. */
+    private var prefsCheckedAt: Long = 0L
+
+    /**
+     * What turns a crashing installed plugin off for the next launch, and starts without plugins after repeated
+     * unexplained crashes (see [dev.ide.core.plugins.PluginCrashGuard]). Declared before [env], which it gates.
+     */
+    val pluginCrashGuard: dev.ide.core.plugins.PluginCrashGuard by lazy {
+        dev.ide.core.plugins.PluginCrashGuard(object : dev.ide.core.plugins.PluginCrashGuard.Prefs {
+            override fun get(key: String): String? = preference(key)
+            override fun set(values: Map<String, String>) = setPreferences(values)
+        })
+    }
 
     init {
         Files.createDirectories(projectsRoot)
@@ -192,12 +227,41 @@ class ProjectManager private constructor(
         pluginSources = pluginSources,
         hostVersion = hostVersion,
         // Under the app's own home rather than a cache dir: a plugin's data is its state, not something the
-        // IDE may drop to reclaim space, and it is swept up by the same backup the projects are.
-        pluginDataRoot = homeDir.resolve("plugin-data"),
+        // IDE may drop to reclaim space. (The project backup does not include it: it holds projects only.)
+        pluginDataRoot = pluginDataRoot,
+        pluginPrivateDataRoot = pluginPrivateRoot,
         // Read lazily: this manager's preference file is opened on demand, so handing over the reader during
         // construction is safe and the keymap sees a rebinding the moment it is saved.
         preferences = { key -> preference(key) },
+        crashSuspended = pluginCrashGuard.crashSuspended(),
+        safeMode = pluginCrashGuard.safeModeRequested(),
     )
+
+    init {
+        // Named while installed, so a plugin uninstalled later reads as itself under "left behind".
+        val named = env.installedPlugins.associate { it.manifest.id to it.manifest.name }
+        if (named.isNotEmpty()) {
+            Thread({ pluginLeftoverStore.remember(named) }, "plugin-names").apply { isDaemon = true }.start()
+        }
+    }
+
+    init {
+        // A plugin turned off for crashing that has since been updated loaded again above; take it out of the
+        // disabled set too, before [pluginChanges] reads that set as this launch's starting point.
+        val lifted = env.liftedCrashSuspensions
+        if (lifted.isNotEmpty()) {
+            setPreference(DISABLED_PLUGINS_KEY, (readDisabledPlugins() - lifted).sorted().joinToString(","))
+            pluginCrashGuard.forget(lifted)
+        }
+    }
+
+    /**
+     * The language servers the user configured in Settings (gopls, rust-analyzer, ...), registered with the
+     * plugins' own before any project opens, so the first engine already serves their languages.
+     */
+    val userLanguageServers: dev.ide.core.lsp.UserLanguageServers =
+        dev.ide.core.lsp.UserLanguageServers(env, homeDir.resolve(dev.ide.core.lsp.UserLanguageServers.FILE_NAME))
+            .also { runCatching { it.apply() } }
 
     /**
      * What has changed about the plugins since [env] loaded them: a plugin app installed, updated or
@@ -294,6 +358,8 @@ class ProjectManager private constructor(
         return applicationContainer.getService(APP_KEYSTORE_REGISTRY)
     }
 
+    // A getter, not a stored property: the init blocks above read preferences during construction, before a
+    // property declared down here is assigned (a stored one is null then, and every early read saw no prefs).
     private val prefsFile: Path get() = homeDir.resolve("prefs.properties")
 
     /** Directories a backup sweeps: the live projects, plus any legacy data still on disk. */
@@ -375,7 +441,10 @@ class ProjectManager private constructor(
     // --- learning scratch projects (hidden; used to compile + run Learn exercises) ---
 
     /** Cached hidden scratch engines, keyed by their console template id (`java-console` / `kotlin-console`). */
-    private val scratchEngines = HashMap<String, IdeServices>()
+    private val scratchEngines = java.util.concurrent.ConcurrentHashMap<String, IdeServices>()
+
+    /** One lock per scratch key, so [scratch] creates each engine once without making other keys wait on it. */
+    private val scratchLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
     /**
      * A hidden, cached single-module project used to compile + run interactive learning exercises. It lives
@@ -385,17 +454,66 @@ class ProjectManager private constructor(
      * its `Main` source per exercise and runs it through [IdeServices.runAndCapture]; the lesson editor also
      * completes against it, so it opens as a FULL engine (not build-only) to have the editor/language stack.
      */
+    /**
+     * The Learn workspace for [key]: a real project the learner edits in the full editor during a lesson, kept
+     * under `<home>/learn-workspaces/` so it never appears in [list] or the picker's recent order. Opened fresh
+     * each call (the caller makes it the active engine, which owns and closes it); created from [templateId]
+     * the first time, with [onCreated] run on the new engine (e.g. to clear the template's sample sources).
+     */
+    fun learnWorkspace(
+        key: String,
+        templateId: String,
+        args: Map<String, String> = emptyMap(),
+        onCreated: (IdeServices) -> Unit = {},
+    ): IdeServices {
+        val dir = learnWorkspaceDir(key)
+        if (ModelPersistence.exists(dir.toString())) return open(dir.toString())
+        val services = IdeServices.createProjectAt(
+            dir, templateId, mapOf(TemplateArgs.NAME to key) + args, sdk(), languageLevel,
+            sharedCachesRoot = homeDir, env = env,
+        )
+        runCatching { onCreated(services) }
+        return services
+    }
+
+    /**
+     * Delete the per-project cache folders older builds wrote and this one no longer reads (see
+     * [StaleProjectCaches]), across the projects, the hidden scratch projects and the lesson workspaces. Every
+     * project this manager opens uses [homeDir] as its shared cache root, which is what makes those folders
+     * stale. Walks the disk, so the host calls it off the main thread; returns the bytes freed.
+     */
+    fun pruneStaleProjectCaches(): Long {
+        val roots = listOf(projectsRoot, homeDir.resolve(".scratch"), homeDir.resolve("learn-workspaces"))
+            .flatMap { parent ->
+                runCatching { Files.newDirectoryStream(parent).use { it.toList() } }.getOrDefault(emptyList())
+            }
+            .filter { runCatching { Files.isDirectory(it) && ModelPersistence.exists(it.toString()) }.getOrDefault(false) }
+            .distinct()
+        val freed = StaleProjectCaches.prune(roots)
+        if (freed > 0) log.info("stale caches: freed ${freed / (1024 * 1024)} MB from ${roots.size} project(s)")
+        return freed
+    }
+
+    /** Where [learnWorkspace] keeps the workspace for [key]. */
+    fun learnWorkspaceDir(key: String): Path = homeDir.resolve("learn-workspaces").resolve(key)
+
     fun scratch(key: String, templateId: String = key, args: Map<String, String> = emptyMap()): IdeServices {
         scratchEngines[key]?.let { return it }
-        val dir = homeDir.resolve(".scratch").resolve(key)
-        val services =
-            if (ModelPersistence.exists(dir.toString())) open(dir.toString())
-            else IdeServices.createProjectAt(
-                dir, templateId, mapOf(TemplateArgs.NAME to key) + args, sdk(), languageLevel,
-                sharedCachesRoot = homeDir, env = env,
-            )
-        scratchEngines[key] = services
-        return services
+        // Callers race for the same scratch (a Compose lesson's prepare and its preview's first lowering ask at
+        // once). Without the lock each opened its own engine on the one folder, a dependency attach landed on
+        // only one of them, and the cache could keep the other, whose preview then waited for Compose forever.
+        synchronized(scratchLocks.computeIfAbsent(key) { Any() }) {
+            scratchEngines[key]?.let { return it }
+            val dir = homeDir.resolve(".scratch").resolve(key)
+            val services =
+                if (ModelPersistence.exists(dir.toString())) open(dir.toString())
+                else IdeServices.createProjectAt(
+                    dir, templateId, mapOf(TemplateArgs.NAME to key) + args, sdk(), languageLevel,
+                    sharedCachesRoot = homeDir, env = env,
+                )
+            scratchEngines[key] = services
+            return services
+        }
     }
 
     /**
@@ -412,8 +530,11 @@ class ProjectManager private constructor(
     fun inspectFolder(dir: Path): ImportableKind = when {
         !Files.isDirectory(dir) -> ImportableKind.NONE
         ModelPersistence.exists(dir.toString()) -> ImportableKind.CODE_ASSIST
-        ProjectSyncService.importerFor(env.platform.extensions, dir) != null -> ImportableKind.EXTERNAL
-        else -> ImportableKind.NONE
+        else -> when (ProjectSyncService.importerFor(env.platform.extensions, dir)?.ownership) {
+            null -> ImportableKind.NONE
+            dev.ide.model.sync.ModelOwnership.IDE -> ImportableKind.ADOPTABLE
+            else -> ImportableKind.EXTERNAL
+        }
     }
 
     fun importExternalProject(sourceDir: Path): IdeServices? {
@@ -531,7 +652,8 @@ class ProjectManager private constructor(
         // An importer claiming the folder can still fail on its contents (an unreadable build script). The
         // fallback is the same as for a folder nothing claimed: an editable project beats no project.
         val adopted = kind == ImportableKind.CODE_ASSIST ||
-            (kind == ImportableKind.EXTERNAL && runCatching { adoptProjectInPlace(here) }.getOrDefault(false))
+            ((kind == ImportableKind.EXTERNAL || kind == ImportableKind.ADOPTABLE) &&
+                runCatching { adoptProjectInPlace(here) }.getOrDefault(false))
         if (adopted) return kind
         IdeServices.adoptPlainFolderAt(here, sdk(), sharedCachesRoot = homeDir, env = env, origin = origin)
         return ImportableKind.NONE
@@ -597,6 +719,28 @@ class ProjectManager private constructor(
 
     /** Delete every [leftoverFolders] folder; returns whether all of them are gone. */
     fun deleteLeftoverFolders(): Boolean = leftoverFolders().map { deleteTreeLenient(it) }.all { it }
+
+    /**
+     * Every id and package name that may own a plugin data directory this launch: the built-ins, the installed
+     * plugins whether or not they loaded, and the packages whose manifest could not be read. Null when plugin
+     * discovery failed, so that nothing is offered for deletion on a partial picture.
+     */
+    private fun pluginOwners(): Set<String>? {
+        if (!env.pluginDiscoveryComplete) return null
+        return buildSet {
+            env.pluginCatalog.all.forEach { add(it.id) }
+            env.installedPlugins.forEach { add(it.manifest.id); add(it.origin.label) }
+            env.rejectedPlugins.forEach { add(it.origin.label) }
+        }
+    }
+
+    /** What uninstalled plugins left behind, largest first; empty when it cannot be told safely. */
+    fun pluginLeftovers(): List<dev.ide.core.plugins.PluginLeftovers.Leftover> =
+        pluginOwners()?.let { pluginLeftoverStore.scan(it) }.orEmpty()
+
+    /** Deletes what the uninstalled plugin [id] left; returns the bytes freed (0 when it is installed or gone). */
+    fun deletePluginLeftover(id: String): Long =
+        pluginOwners()?.let { pluginLeftoverStore.delete(id, it) } ?: 0L
 
     /**
      * Give the project rooted at [rootPath] the display name [name]. Only the name changes: the directory, the
@@ -683,8 +827,22 @@ class ProjectManager private constructor(
     private fun readDisabledPlugins(): Set<String> =
         preference(DISABLED_PLUGINS_KEY)?.split(",")?.mapNotNull { it.trim().ifEmpty { null } }?.toSet() ?: emptySet()
 
+    /**
+     * The installed plugin whose code is on [t]'s stack (or a cause's), with what the crash guard records of it;
+     * null when none is. For a process with no UI of its own (the `:build` daemon) to name the plugin that is
+     * killing it, so the UI process can turn that plugin off.
+     */
+    fun blameCrash(t: Throwable): dev.ide.core.plugins.PluginCrashGuard.Blamed? {
+        val loaders = env.externalPluginLoaders.takeIf { it.isNotEmpty() } ?: return null
+        val id = dev.ide.core.plugins.PluginBlame.ofLoaders(loaders).blame(t) ?: return null
+        val manifest = env.installedPlugins.firstOrNull { it.manifest.id == id }?.manifest
+        return dev.ide.core.plugins.PluginCrashGuard.Blamed(id, manifest?.version ?: "?", manifest?.name ?: id)
+    }
+
     /** Persist [ids] as the disabled built-in plugins; takes effect on the next launch. */
     fun setDisabledPlugins(ids: Set<String>) {
+        // A plugin turned off for crashing that the user turns back on is theirs to try again: forget the crash.
+        pluginCrashGuard.forget(readDisabledPlugins() - ids)
         setPreference(DISABLED_PLUGINS_KEY, ids.sorted().joinToString(","))
         pluginChanges.choicesChanged(ids, consentedPlugins())
     }
@@ -704,6 +862,84 @@ class ProjectManager private constructor(
         pluginChanges.choicesChanged(disabledPlugins(), ids)
     }
 
+    /** What [applyPluginChoicesLive] did: plugins loaded and unloaded now, and the ones left for a restart, with why. */
+    data class LivePluginChanges(val loaded: List<String>, val unloaded: List<String>, val failed: Map<String, String>)
+
+    /**
+     * Apply the user's current enable and consent decisions for INSTALLED plugins in the running app: load each
+     * one that is now allowed and on, unload each one that is now off, so an answer on the Plugins screen takes
+     * effect at once. A plugin that cannot be taken up live (its load fails, another running plugin depends on
+     * it) stays in [pluginChanges] for a restart. Built-ins still change on the next launch.
+     */
+    @Synchronized
+    fun applyPluginChoicesLive(): LivePluginChanges {
+        env.setPluginChoices(disabledPlugins(), consentedPlugins())
+        val catalog = env.pluginCatalog
+        val loaded = ArrayList<String>()
+        val unloaded = ArrayList<String>()
+        val failed = LinkedHashMap<String, String>()
+        // Off first, then on, each repeated while it makes progress: a dependent has to go before what it needs,
+        // and come up after it.
+        val toUnload = catalog.externalIds.filterTo(ArrayList()) { !catalog.isEnabled(it) && env.isPluginRunning(it) }
+        do {
+            val before = toUnload.size
+            toUnload.removeAll { id -> (env.unloadPluginNow(id) == null).also { if (it) unloaded += id else failed[id] = env.unloadPluginNow(id) ?: "" } }
+        } while (toUnload.isNotEmpty() && toUnload.size < before)
+        val toLoad = catalog.externalIds.filterTo(ArrayList()) { catalog.isEnabled(it) && !env.isPluginRunning(it) }
+        do {
+            val before = toLoad.size
+            toLoad.removeAll { id ->
+                when (val r = env.loadPluginNow(id)) {
+                    is ApplicationEnvironment.PluginReload.Reloaded -> { loaded += id; failed.remove(id); true }
+                    is ApplicationEnvironment.PluginReload.Failed -> { failed[id] = r.reason; r.unloaded }
+                }
+            }
+        } while (toLoad.isNotEmpty() && toLoad.size < before)
+        // What now runs as decided needs no restart, and neither does a plugin that is off and was never running.
+        for (id in loaded + unloaded) pluginChanges.settled(id)
+        for (id in catalog.externalIds) if (id !in failed && !catalog.isEnabled(id) && !env.isPluginRunning(id)) pluginChanges.settled(id)
+        if (loaded.isNotEmpty() || unloaded.isNotEmpty()) runCatching { appRestarter()?.refreshPluginProcesses() }
+        return LivePluginChanges(loaded, unloaded, failed)
+    }
+
+    /**
+     * Plugin app [packageName] was installed or installed over while the app runs. Listed at once; a running
+     * plugin gets its new build in place, and one already allowed and on (installed again) is loaded. A new
+     * plugin is only listed: it waits for consent. [plugin] is null for a package whose manifest could not be
+     * read, which stays listed for a restart.
+     */
+    @Synchronized
+    fun pluginPackageInstalled(packageName: String, plugin: dev.ide.plugin.external.DiscoveredPlugin?, name: String?) {
+        pluginChanges.packageInstalled(packageName, name)
+        if (plugin == null) return
+        val id = plugin.manifest.id
+        when (val r = env.pluginAppeared(plugin)) {
+            is ApplicationEnvironment.PluginArrival.Reloaded -> {
+                pluginChanges.settled(id, packageName)
+                runCatching { appRestarter()?.refreshPluginProcesses() }
+            }
+            is ApplicationEnvironment.PluginArrival.Listed -> {
+                if (!env.pluginCatalog.isEnabled(id)) {
+                    pluginChanges.settled(id, packageName)
+                } else if (env.loadPluginNow(id) is ApplicationEnvironment.PluginReload.Reloaded) {
+                    pluginChanges.settled(id, packageName)
+                    runCatching { appRestarter()?.refreshPluginProcesses() }
+                }
+            }
+            is ApplicationEnvironment.PluginArrival.NeedsRestart -> log.info("plugin '$id' waits for a restart: ${r.reason}")
+        }
+    }
+
+    /** Plugin app [packageName] was uninstalled while the app runs: unloaded and dropped from the lists. */
+    @Synchronized
+    fun pluginPackageRemoved(packageName: String) {
+        pluginChanges.packageRemoved(packageName)
+        val id = env.pluginRemoved(packageName) ?: return
+        if (env.isPluginRunning(id)) return
+        pluginChanges.settled(id, packageName)
+        runCatching { appRestarter()?.refreshPluginProcesses() }
+    }
+
     /** The host's restarter, or null on a host that cannot restart itself (desktop, tests). */
     fun appRestarter(): AppRestarter? = env.container.getServiceOrNull(APP_RESTARTER)
 
@@ -720,11 +956,16 @@ class ProjectManager private constructor(
      * The prefs as last read, re-read only when the file changed. Every [preference] call used to open and
      * parse the whole file, and Settings reads dozens of keys per frame it rebuilds (one per control, about
      * 30 per [dev.ide.core.settings.SettingsStore.load]), on the UI thread: that was the lag in the settings
-     * screens. One stat per read still sees a write from another process (the `:build` daemon shares this
-     * file). Callers must not mutate the result.
+     * screens. The file is stat'ed at most every [PREFS_RECHECK_NANOS], which still sees a write from another
+     * process (the `:build` daemon shares this file) within a fraction of a second; this process's own writes
+     * land in the cache at once. The keymap reads two keys per command on every key press, so a stat per read
+     * was dozens of syscalls and path objects per keystroke. Callers must not mutate the result.
      */
     private fun cachedPrefs(): Properties = synchronized(prefsLock) {
+        val now = System.nanoTime()
+        prefsCache?.let { if (now - prefsCheckedAt < PREFS_RECHECK_NANOS) return it }
         val stamp = stampOf(prefsFile)
+        prefsCheckedAt = now
         prefsCache?.takeIf { stamp == prefsStamp }?.let { return it }
         return loadPrefs().also { prefsCache = it; prefsStamp = stamp }
     }
@@ -768,8 +1009,10 @@ class ProjectManager private constructor(
         val name = file.fileName.toString()
         if (name == "android.jar" || name == "debug.keystore") return true
         val rel = root.relativize(file).toString().replace(File.separatorChar, '/')
-        if (rel.contains(".platform/caches/")) return true
-        return rel.split('/').any { it == "build" || it == "exports" || it == ".gradle" || it == TRASH_DIR }
+        if (rel.contains(".platform/caches/") || rel.contains(".platform/local-history/")) return true
+        if (rel.split('/').any { it == ".gradle" || it == TRASH_DIR }) return true
+        // `build/` and `exports/` are output only outside a source tree; a package named `build` is source.
+        return ProjectFiles.isBuildOutput(rel, isDirectory = false, outputDirs = COPY_OUTPUT_DIRS, products = false)
     }
 
     // --- shareable project packages (.caproj) ---
@@ -925,6 +1168,11 @@ class ProjectManager private constructor(
 
     // --- legacy project recovery ---
 
+    /** Whether any of [legacyDataDirs] holds anything: an earlier version of the app was used on this device. */
+    fun hasLegacyData(): Boolean = legacyDataDirs.any { dir ->
+        runCatching { Files.isDirectory(dir) && Files.list(dir).use { it.findAny().isPresent } }.getOrDefault(false)
+    }
+
     /**
      * One-time recovery for users upgrading from a build that kept projects in internal app storage (before
      * the move to external app storage): copy every loadable project workspace found under [legacyDataDirs]
@@ -977,8 +1225,9 @@ class ProjectManager private constructor(
         Files.walk(src).use { stream ->
             stream.forEach { path ->
                 val rel = src.relativize(path).toString().replace(File.separatorChar, '/')
-                if (rel.contains(".platform/caches/") ||
-                    rel.split('/').any { it == "build" || it == ".gradle" }
+                if (rel.contains(".platform/caches/") || rel.contains(".platform/local-history/") ||
+                    rel.split('/').any { it == ".gradle" } ||
+                    ProjectFiles.isBuildOutput(rel, isDirectory = Files.isDirectory(path), outputDirs = setOf("build"), products = false)
                 ) return@forEach
                 val target = dest.resolve(src.relativize(path).toString())
                 if (Files.isDirectory(path)) Files.createDirectories(target)
@@ -1046,6 +1295,9 @@ class ProjectManager private constructor(
         name.trim().lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
 
     companion object {
+        /** How long [cachedPrefs] trusts its copy before stat'ing the file again. */
+        private const val PREFS_RECHECK_NANOS = 250_000_000L
+
         private const val LEGACY_IMPORTED_PREF = "legacy.projects.imported"
         /** [trashDir]'s name under the projects folder. */
         private const val TRASH_DIR = ".trash"
@@ -1120,10 +1372,22 @@ class ProjectManager private constructor(
             appLogChannel: AppLogChannel? = null,
             /** Whether app-log forwarding is enabled (the "Forward app logs" setting; read per build). Default on. */
             appLogEnabledProvider: () -> Boolean = { true },
+            /** Where debug builds download pre-dexed libraries from (read per build); null = off. */
+            dexPackUrlProvider: () -> String? = { dev.ide.android.support.pack.LibraryPack.DEFAULT_BASE_URL },
+            /** The app's pre-dexed bundled jars, by name (see [AndroidDeviceTools.predexedJars]). */
+            predexedJars: Map<String, Path> = emptyMap(),
             /** The host's installed-plugin sources (on device: the installed plugin APKs). */
             pluginSources: List<dev.ide.plugin.external.PluginSource> = emptyList(),
             /** The running IDE's version, checked against an installed plugin's `minHostVersion`. */
             hostVersion: String? = null,
+            /** The app's private storage for plugins' `privateDataDir`s (`<filesDir>/plugin-private`). */
+            pluginPrivateDataRoot: Path? = null,
+            /** Directories plugins used before `privateDataDir`, by plugin id. */
+            legacyPluginDirs: Map<String, List<Path>> = emptyMap(),
+            /** This install's own debug keystore (see [AndroidDeviceTools.userDebugKeystore]). */
+            userDebugKeystore: Path? = null,
+            /** Who signed an installed app (see [AndroidDeviceTools.installedSignerSha256]). */
+            installedSignerSha256: (String) -> String? = { null },
         ): ProjectManager {
 
 
@@ -1138,7 +1402,9 @@ class ProjectManager private constructor(
             // android.jar is the first boot entry; later entries (the desugar stubs) join the compile platform.
             val tools = AndroidDeviceTools(Paths.get(bootClasspath.first()), androidToolsDir, debugKeystore, deviceApiLevel,
                 desugarStubs = bootClasspath.drop(1).map { Paths.get(it) }, r8Shrinker = r8Shrinker, r8MergeDexer = r8MergeDexer,
-                mergeChunkProvider = mergeChunkProvider, appLogRuntimeJar = appLogRuntimeJar, appLogEnabled = appLogEnabledProvider)
+                mergeChunkProvider = mergeChunkProvider, appLogRuntimeJar = appLogRuntimeJar, appLogEnabled = appLogEnabledProvider,
+                dexPackUrl = dexPackUrlProvider, predexedJars = predexedJars,
+                userDebugKeystore = userDebugKeystore, installedSignerSha256 = installedSignerSha256)
             return ProjectManager(
                 projectsRoot,
                 projectsRoot.parent ?: projectsRoot,
@@ -1156,6 +1422,8 @@ class ProjectManager private constructor(
                 kotlinCompiler = kotlinCompiler,
                 pluginSources = pluginSources,
                 hostVersion = hostVersion,
+                pluginPrivateDataRoot = pluginPrivateDataRoot,
+                legacyPluginDirs = legacyPluginDirs,
             )
         }
     }

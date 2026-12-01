@@ -1,6 +1,7 @@
 package dev.ide.lang.kotlin.resolve
 
 import dev.ide.kotlin.syntax.psi.KtCallExpression
+import dev.ide.kotlin.syntax.psi.KtCallableReferenceExpression
 import dev.ide.kotlin.syntax.psi.KtDotQualifiedExpression
 import dev.ide.kotlin.syntax.psi.KtElement
 import dev.ide.kotlin.syntax.psi.KtLambdaExpression
@@ -33,7 +34,7 @@ internal fun KotlinResolver.inferCallBindings(
 
     call.typeArgumentList?.arguments?.takeIf { it.isNotEmpty() }?.let { targs ->
         sym.typeParameters.forEachIndexed { i, name ->
-            targs.getOrNull(i)?.typeReference?.text?.let { service.typeFromText(it, fileContext) }
+            targs.getOrNull(i)?.typeReference?.text?.let { service.typeFromText(it, fileContext, enclosingClassFqnOf(call)) }
                 ?.let { cs.fix(name, it) }
         }
         return cs.solve(erasure)
@@ -90,8 +91,20 @@ internal fun KotlinResolver.inferCallBindings(
                     ?.takeIf { r -> r.typeArguments.any { (it as? KotlinType)?.isTypeParameter == true } }
                     ?.let { inferBuilderVars(it, expr, cs) }
             }
+        } else if (expr is KtCallableReferenceExpression && service.functionalShape(pt) != null) {
+            // A callable reference fills a functional parameter as a lambda does: its target's result
+            // constrains the functional return (`let(regex::find)` ⇒ `R = MatchResult?`). Its own type is a
+            // `KFunction`/`KProperty`, which never unifies with `(T) -> R`, so the generic branch bound nothing.
+            val shape = service.functionalShape(pt)!!
+            val functionalReturn = (shape.returnType as? KotlinType)?.let { service.substitute(it, cs.solve()) }
+            if (!coercesResultToUnit(functionalReturn)) {
+                callableReferenceResultType(expr)?.let { cs.addSubtypeConstraint(it, shape.returnType) }
+            }
         } else {
-            inferType(expr)?.let { cs.addSubtypeConstraint(it, pt) } // argument ≤ parameter
+            // A SPREAD argument (`listOf(*arr)`) passes the array's ELEMENTS to the vararg, whose parameter type
+            // is the element type: constraining the whole `Array<String>` against it typed the call `List<Array>`.
+            val argType = inferType(expr)?.let { if (arg.getSpreadElement() != null) spreadElementType(it) else it }
+            argType?.let { cs.addSubtypeConstraint(it, pt) } // argument ≤ parameter
         }
     }
     // No erasure fallback: return ONLY variables a constraint solved, so the caller's additive merge touches
@@ -123,6 +136,17 @@ private fun KotlinResolver.inferBuilderVars(
                 service.membersNamed(receiverType.qualifiedName, receiverType.typeArguments, name)
                     .firstOrNull { it.kind == SymbolKind.METHOD && it.paramTypes.size == e.valueArguments.size }
                     ?.let { member ->
+                        // Fixation on demand: a builder call whose result IS one of the builder's variables
+                        // (`get(): S`), used where its type is needed (an argument of another call, a receiver),
+                        // fixes that variable to what the calls before it constrained. A later call no longer
+                        // widens it: `yield(b); myWith(get()) { }; yield(a)` keeps `S = B`, and `yield(a)` is the
+                        // mismatch.
+                        val result = member.type as? KotlinType
+                        if (result != null && result.isTypeParameter && e.valueArguments.isEmpty() && resultIsDemanded(e)) {
+                            cs.solve()[result.qualifiedName]?.let { fixed ->
+                                (fixed as? KotlinType)?.takeIf { !it.isTypeParameter }?.let { cs.fix(result.qualifiedName, it) }
+                            }
+                        }
                         e.valueArguments.forEachIndexed { i, arg ->
                             val pt = member.paramTypes.getOrNull(i) as? KotlinType
                                 ?: return@forEachIndexed
@@ -141,6 +165,19 @@ private fun KotlinResolver.inferBuilderVars(
     visit(body)
 }
 
+/** Whether [call]'s value is consumed where its type has to be known: as a call's argument or as a receiver. */
+private fun resultIsDemanded(call: KtCallExpression): Boolean {
+    var e: KtElement = call
+    val q = call.parent as? KtQualifiedExpression
+    if (q != null && q.selectorExpression === call) {
+        if (q.parent is KtQualifiedExpression && (q.parent as KtQualifiedExpression).receiverExpression === q) return true
+        e = q
+    }
+    val p = e.parent
+    return p is dev.ide.kotlin.syntax.psi.KtValueArgument ||
+        (p is KtQualifiedExpression && p.receiverExpression === e)
+}
+
 /** A call reached on the IMPLICIT builder receiver: a bare `member(args)` (no qualifier) or an explicit
  *  `this.member(args)` — not `other.member(args)` (a call on some other value). */
 private fun isBuilderReceiverCall(call: KtCallExpression): Boolean {
@@ -155,3 +192,19 @@ internal fun KotlinResolver.newConstraintSystem(sym: KotlinSymbol): KotlinConstr
     sym.typeParameters.forEach { cs.registerVariable(it, bounds[it] as? KotlinType) }
     return cs
 }
+
+/** The element type a spread `*arr` contributes to a vararg: `Array<E>` → E, a primitive array → its primitive
+ *  (`IntArray` → Int). Null when [arrayType] is not an array, so no constraint is guessed from it. */
+internal fun KotlinResolver.spreadElementType(arrayType: KotlinType): KotlinType? {
+    if (arrayType.qualifiedName == "kotlin.Array") return arrayType.typeArguments.firstOrNull() as? KotlinType
+    val prim = PRIMITIVE_ARRAY_ELEMENTS[arrayType.qualifiedName] ?: return null
+    return service.typeByFqn(prim)
+}
+
+private val PRIMITIVE_ARRAY_ELEMENTS = mapOf(
+    "kotlin.IntArray" to "kotlin.Int", "kotlin.LongArray" to "kotlin.Long", "kotlin.ShortArray" to "kotlin.Short",
+    "kotlin.ByteArray" to "kotlin.Byte", "kotlin.CharArray" to "kotlin.Char", "kotlin.FloatArray" to "kotlin.Float",
+    "kotlin.DoubleArray" to "kotlin.Double", "kotlin.BooleanArray" to "kotlin.Boolean",
+    "kotlin.UIntArray" to "kotlin.UInt", "kotlin.ULongArray" to "kotlin.ULong",
+    "kotlin.UShortArray" to "kotlin.UShort", "kotlin.UByteArray" to "kotlin.UByte",
+)

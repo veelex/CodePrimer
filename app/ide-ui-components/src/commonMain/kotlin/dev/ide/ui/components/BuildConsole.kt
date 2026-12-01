@@ -1,5 +1,6 @@
 package dev.ide.ui.components
 
+import dev.ide.ui.LocalBackendText
 import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
@@ -51,6 +52,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -59,7 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.window.Dialog
+import dev.ide.ui.dialog.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -103,6 +106,7 @@ import dev.ide.ui.generated.resources.buildc_status_idle
 import dev.ide.ui.generated.resources.buildc_status_running
 import dev.ide.ui.generated.resources.buildc_status_succeeded
 import dev.ide.ui.generated.resources.buildc_status_failed
+import dev.ide.ui.generated.resources.run_stopped
 import dev.ide.ui.generated.resources.buildc_copied
 import dev.ide.ui.generated.resources.buildc_copy
 import dev.ide.ui.generated.resources.buildc_working
@@ -258,10 +262,11 @@ fun BuildConsole(
                 BuildTab.Logcat -> LtrContent { LogcatTab(appLog) { backend?.build?.clearAppLog() } }
             }
         }
-        // A compact native ad in the console footer, only while nothing is building — a natural pause, never
-        // over a running build — and only in a console tall enough to spare the room. Renders nothing unless ads
-        // are active.
-        if (!running) FooterAdSlot(AdPlacement.BUILD_CONSOLE, paneHeight)
+        // The console footer's ad: a compact native card while nothing is building (a natural pause), and a
+        // banner a few seconds into a running build, while the log is being watched rather than tapped. Each only
+        // in a console tall enough to spare the room; neither renders unless ads are active.
+        if (running) BuildRunningBannerSlot(paneHeight, Modifier.chromePadding())
+        else FooterAdSlot(AdPlacement.BUILD_CONSOLE, paneHeight)
     }
     }
     }
@@ -328,7 +333,9 @@ private fun Header(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(CaIcons.terminal, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        SeasonalBuildGlyph(state.status, size = 18.dp) {
+            Icon(CaIcons.terminal, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Text(
             stringResource(Res.string.buildc_build),
             color = MaterialTheme.colorScheme.onSurface,
@@ -365,7 +372,7 @@ private fun Header(
                 softWrap = false
             )
         }
-        StatusPill(state.status)
+        StatusPill(state.status, state.stopped)
         // The window's actions fade when the console is idle and not hovered (see ToolWindowFrame); the
         // build's own status above stays.
         Row(
@@ -412,8 +419,9 @@ private fun MiniCount(icon: ImageVector, count: Int, color: Color) {
 }
 
 @Composable
-private fun StatusPill(status: RunStatus) {
+private fun StatusPill(status: RunStatus, stopped: Boolean = false) {
     val (text, color) = when (status) {
+        RunStatus.Failed if stopped -> stringResource(Res.string.run_stopped) to MaterialTheme.colorScheme.onSurfaceVariant
         RunStatus.Idle -> stringResource(Res.string.buildc_status_idle) to MaterialTheme.colorScheme.onSurfaceVariant
         RunStatus.Running -> stringResource(Res.string.buildc_status_running) to MaterialTheme.colorScheme.primary
         RunStatus.Succeeded -> stringResource(Res.string.buildc_status_succeeded) to Ide.colors.run
@@ -565,12 +573,18 @@ private fun RunningStrip(steps: List<BuildStepUi>) {
             )
             Text("$done/$total", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodySmall)
         }
-        LinearProgressIndicator(
-            progress = { progress },
-            modifier = Modifier.fillMaxWidth().height(3.dp),
-            color = MaterialTheme.colorScheme.primary,
-            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        )
+        if (isHalloween()) {
+            PumpkinProgress(progress = { progress }, modifier = Modifier.fillMaxWidth().height(12.dp))
+        } else if (isWinter()) {
+            StarlightProgress(progress = { progress }, modifier = Modifier.fillMaxWidth().height(12.dp))
+        } else {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth().height(3.dp),
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            )
+        }
     }
 }
 
@@ -623,7 +637,7 @@ private fun ConsoleTabs(
             ) { onSelect(BuildTab.Logcat) }
             // Plugin-contributed BOTTOM tool windows.
             pluginTabs.forEach { tw ->
-                TabItem(tw.title, activePluginTab == tw.id) { onSelectPlugin(tw.id) }
+                TabItem(LocalBackendText.current.tr(tw.title), activePluginTab == tw.id) { onSelectPlugin(tw.id) }
             }
         }
         if (!inline) Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant))
@@ -1108,7 +1122,14 @@ private fun LogLineRow(
                 style = MaterialTheme.typography.labelSmall,
                 maxLines = 1,
                 modifier = Modifier.align(Alignment.TopStart)
-                    .graphicsLayer { translationX = reveal() - slotPx },
+                    .graphicsLayer {
+                        val r = reveal()
+                        translationX = r - slotPx
+                        // Parked, it sits one slot to the left of the row's start, but the row is padded on
+                        // that side and a label wider than the slot minus the padding showed its last digits
+                        // there at rest ("8 > Task :app:..."). Hidden until a drag brings it in.
+                        alpha = (r / slotPx).coerceIn(0f, 1f)
+                    },
             )
         }
         return
@@ -1388,11 +1409,41 @@ private fun StepsTab(steps: List<BuildStepUi>) {
         EmptyState(stringResource(Res.string.buildc_no_steps), Modifier.fillMaxSize())
         return
     }
+    // Open on the step that is running, not the top of a long task graph: the list starts there on its first
+    // frame (the tab is composed fresh each time it is selected), then follows each new running step.
+    val anchor = runningStepAnchor(steps)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = anchor ?: 0)
+    val runningIndex by rememberUpdatedState(steps.indexOfFirst { it.status == StepStatus.Running })
+    // Cleared when the user scrolls the running step out of view, so following never fights their reading;
+    // set again once a scroll ends with it back in view (or with nothing running, which covers the next build).
+    // Our own animateScrollToItem ends with the running step in view, so it never clears this by itself.
+    var following by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) {
+                val running = runningIndex
+                following = running < 0 || listState.layoutInfo.visibleItemsInfo.any { it.index == running }
+            }
+        }
+    }
+    LaunchedEffect(anchor) {
+        if (anchor != null && following) runCatching { listState.animateScrollToItem(anchor) }
+    }
     // Per-row selection (see LogColumn): keeps a scrolled-off selected step from crashing the outer
     // SelectionManager with a stale selectable id. Whole-list copy is the tab's Copy button.
-    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         items(steps) { SelectionContainer { StepRow(it) } }
     }
+}
+
+/**
+ * The index the Steps list scrolls to so the running step is in view: the first running step (the earliest of
+ * parallel ones, so the others show below it), with [context] settled steps above it to show where the build
+ * came from. Null when nothing is running, which leaves the list where it is.
+ */
+internal fun runningStepAnchor(steps: List<BuildStepUi>, context: Int = 2): Int? {
+    val running = steps.indexOfFirst { it.status == StepStatus.Running }
+    return if (running < 0) null else (running - context).coerceAtLeast(0)
 }
 
 @Composable
