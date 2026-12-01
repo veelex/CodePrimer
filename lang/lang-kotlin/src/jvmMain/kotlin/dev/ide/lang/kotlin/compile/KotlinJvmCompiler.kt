@@ -116,7 +116,7 @@ class KotlinJvmCompiler : KotlinCompilerBackend {
         val collector = RecordingMessageCollector()
         val exit = runCatching { K2JVMCompiler().exec(collector, Services.EMPTY, args) }
             .getOrElse {
-                val threw = "error: kotlinc threw: ${it.javaClass.name}: ${it.message}"
+                val threw = "error: kotlinc threw: ${describeThrow(it)}"
                 return KotlinCompileResult(
                     false, collector.messages + threw, emptyMap(), collector.diagnostics + internalError(threw),
                 )
@@ -150,6 +150,10 @@ class KotlinJvmCompiler : KotlinCompilerBackend {
         // LightTree path would die with NoClassDefFoundError fir/lightTree/LightTree.
         useFirLT = false
         reportOutputFiles = true   // emit OUTPUT messages -> source->.class mapping recovered by the collector
+        // Compiled ahead of time (a GraalVM native image) the compiler is in no jar, and looking for the one it
+        // was loaded from, which is how it finds its home when given none, fails the compile. Nothing is read
+        // from the home here (no stdlib, no reflect, no scripting), so any folder serves.
+        if (compiledAheadOfTime) kotlinHome = System.getProperty("java.io.tmpdir") ?: "."
         if (friendPaths.isNotEmpty()) this.friendPaths = friendPaths.map { it.toString() }.toTypedArray()
         if (onArt) {
             noJdk = true    // ART has no JDK; the platform is android.jar, folded into the classpath
@@ -202,6 +206,8 @@ class KotlinJvmCompiler : KotlinCompilerBackend {
             }
         }
     }
+
+    private val compiledAheadOfTime: Boolean = System.getProperty("org.graalvm.nativeimage.imagecode") != null
 
     @Volatile private var warmedUp = false
     private val warmLock = Any()
@@ -273,4 +279,16 @@ class KotlinJvmCompiler : KotlinCompilerBackend {
         fun outputs(): Map<Path, List<Path>> =
             sourceToOut.entries.associate { (src, outs) -> src.normalize() to outs.map { it.normalize() } }
     }
+}
+
+/**
+ * A compiler crash in one line the user (and a bug report) can act on: every exception in the cause chain, then
+ * where the innermost one was thrown. An `ExceptionInInitializerError` alone says nothing; its cause names the
+ * class whose static initializer failed and why.
+ */
+internal fun describeThrow(t: Throwable): String {
+    val chain = generateSequence(t) { it.cause.takeIf { c -> c !== it } }.take(8).toList()
+    val causes = chain.joinToString(" <- ") { "${it.javaClass.name}: ${it.message}" }
+    val frames = chain.last().stackTrace.take(4).joinToString(" | ") { "${it.className}.${it.methodName}:${it.lineNumber}" }
+    return if (frames.isEmpty()) causes else "$causes at $frames"
 }

@@ -35,6 +35,18 @@ class KotlinKeywordCompletionTest {
     }
 
     @Test
+    fun setterParameterOffersValue() {
+        // #1774: the slot offered nothing of its own, so the popup held only buffer words (`var`).
+        val typed = items("package demo\nvar num = 10\n    get() = field\n    set(va|) { println(\"set\") }")
+        val value = typed.firstOrNull { it.label == "value" }
+        assertEquals(CompletionItemKind.PARAMETER, value?.kind, "a setter parameter should offer `value`; got ${typed.map { it.label }}")
+        assertEquals("value", value?.insertText)
+        assertTrue("value" in labels("package demo\nclass C {\n    var num = 10\n        set(|) { field = 1 }\n}"), "an empty setter parameter list should offer `value`")
+        assertFalse("value" in labels("package demo\nfun f(va|) {}"), "`value` belongs to a setter only")
+        assertFalse("value" in labels("package demo\nvar num = 10\n    set(nu|) {}"), "`value` must still match what was typed")
+    }
+
+    @Test
     fun returnOfferedInFunctionBody() {
         assertTrue("return" in labels("package demo\nfun g() { ret| }"), "expected `return` in a function body")
     }
@@ -64,10 +76,10 @@ class KotlinKeywordCompletionTest {
 
     @Test
     fun argumentPositionExcludesStatementKeywords() {
-        // Inside a call's argument list only expression keywords belong — `val`/`for` must not appear.
+        // Inside a call's argument list only expression keywords belong — no `val`. The loops and `fun` are
+        // offered there, as IntelliJ's K2 keyword set has them in every expression slot (keywords/InArgumentList).
         val ls = labels("package demo\nfun box(w: Int) {}\nfun g() { box(|) }")
         assertFalse("val" in ls, "no `val` in an argument slot; got $ls")
-        assertFalse("for" in ls, "no `for` in an argument slot; got $ls")
         assertTrue("null" in ls, "expected `null` in an expression position; got $ls")
     }
 
@@ -148,10 +160,11 @@ class KotlinKeywordCompletionTest {
     }
 
     @Test
-    fun noinlineAndCrossinlineOnlyInInlineFunction() {
+    fun noinlineAndCrossinlineInAnyFunctionsParameterList() {
         assertTrue("noinline" in labels("package demo\ninline fun f(n|) {}"), "inline fun should offer `noinline`")
         assertTrue("crossinline" in labels("package demo\ninline fun f(cross|) {}"), "inline fun should offer `crossinline`")
-        assertFalse("noinline" in labels("package demo\nfun f(n|) {}"), "a non-inline fun must not offer `noinline`")
+        // IntelliJ's keyword completion offers them in any function's parameter list (`InTopFunParametersList`).
+        assertTrue("noinline" in labels("package demo\nfun f(n|) {}"), "a non-inline fun offers `noinline` as IntelliJ does")
     }
 
     @Test
@@ -350,12 +363,13 @@ class KotlinKeywordCompletionTest {
     }
 
     @Test
-    fun importAliasSpotOffersOnlyAs() {
-        // The alias slot admits `as` alone — the top-level declaration keywords the caret's file scope would
-        // otherwise surface (`abstract`, `annotation class`, …) must not leak in.
+    fun importAliasSpotOffersAsAndWhatMayFollowTheImport() {
+        // IntelliJ's `AfterImportDirective`: after the last import, on its line, `as` and what may start the next
+        // line (a declaration, another import). Before another import only `as` (`AsBetweenImportDirectives`).
         val ls = labels("package demo\nimport foo.Bar a|")
-        assertFalse("abstract" in ls, "no top-level modifier in an import-alias slot; got $ls")
-        assertFalse("annotation class" in ls, "no declaration head in an import-alias slot; got $ls")
+        assertTrue("as" in ls && "abstract" in ls && "annotation class" in ls, "got $ls")
+        val between = labels("package demo\nimport foo.Bar a|\nimport foo.Baz")
+        assertTrue("as" in between && "abstract" !in between, "got $between")
     }
 
     @Test

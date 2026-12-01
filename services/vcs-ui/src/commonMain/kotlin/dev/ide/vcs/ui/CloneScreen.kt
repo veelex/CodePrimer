@@ -1,5 +1,6 @@
 package dev.ide.vcs.ui
 
+import dev.ide.ui.distinctKeys
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -134,6 +136,7 @@ internal fun CloneScreen(ctx: ScreenContext) {
         title = stringResource(Res.string.vcs_clone_title),
         onBack = ctx::back,
         large = false,
+        snackbarHost = { FeedbackStrip(feedback, Modifier.navigationBarsPadding()) },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             Column(
@@ -162,7 +165,6 @@ internal fun CloneScreen(ctx: ScreenContext) {
                     }
                 }
             }
-            FeedbackStrip(feedback)
             if (authFailed) {
                 CloneAuthNotice(
                     signedIn = accounts.isNotEmpty(),
@@ -213,7 +215,7 @@ internal fun CloneScreen(ctx: ScreenContext) {
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 } else {
-                    LazyColumn(Modifier.fillMaxSize()) {
+                    LazyColumn(Modifier.fillMaxSize()) { distinctKeys {
                         itemsKeyed(repos, key = { it.fullName }) { repo ->
                             RepoRow(repo) {
                                 url = repo.cloneUrl
@@ -221,7 +223,7 @@ internal fun CloneScreen(ctx: ScreenContext) {
                             }
                         }
                         item("tail") { Spacer(Modifier.height(24.dp)) }
-                    }
+                    } }
                 }
             }
         }

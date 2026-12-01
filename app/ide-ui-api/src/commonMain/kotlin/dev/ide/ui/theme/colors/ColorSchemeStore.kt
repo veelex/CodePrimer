@@ -32,11 +32,25 @@ class ColorSchemeStore(
         get(defKey(id))?.takeIf { it.isNotBlank() }?.let { ColorSchemeJson.decode(it, fallbackId = id) }
     }
 
-    /** Presets first, then the user's — the order the picker shows. */
-    fun all(): List<EditorColorScheme> = BuiltInColorSchemes.all + userSchemes()
+    /** Presets first, then any keepsakes unlocked, then the ones plugins ship, then the user's — the order the
+     *  picker shows. */
+    fun all(): List<EditorColorScheme> =
+        BuiltInColorSchemes.all + unlockedKeepsakes() + ContributedColorSchemes.all + userSchemes()
 
+    /** The keepsake schemes (see [BuiltInColorSchemes.keepsakes]) this user has unlocked, in unlock order. */
+    fun unlockedKeepsakes(): List<EditorColorScheme> = keepsakeIds().mapNotNull { BuiltInColorSchemes.keepsake(it) }
+
+    /** Add the keepsake [id] to the picker for good. Unknown ids and repeats are ignored. */
+    fun unlockKeepsake(id: String) {
+        if (BuiltInColorSchemes.keepsake(id) == null) return
+        val ids = keepsakeIds()
+        if (id !in ids) set(KEEPSAKES_KEY, (ids + id).joinToString(","))
+    }
+
+    // A keepsake resolves whether or not it is listed: it can only have become active by being unlocked, and
+    // an active id must never fall back to the default because a preference was lost.
     fun byId(id: String): EditorColorScheme? =
-        BuiltInColorSchemes.byId(id) ?: get(defKey(id))
+        BuiltInColorSchemes.byId(id) ?: BuiltInColorSchemes.keepsake(id) ?: ContributedColorSchemes.byId(id) ?: get(defKey(id))
             ?.takeIf { it.isNotBlank() }
             ?.let { ColorSchemeJson.decode(it, fallbackId = id) }
 
@@ -45,7 +59,7 @@ class ColorSchemeStore(
      * the presets are the one thing a user can always get back to.
      */
     fun save(scheme: EditorColorScheme) {
-        if (BuiltInColorSchemes.byId(scheme.id) != null) return
+        if (isReadOnly(scheme.id)) return
         set(defKey(scheme.id), ColorSchemeJson.encode(scheme, pretty = false))
         val ids = ids()
         if (scheme.id !in ids) set(IDS_KEY, (ids + scheme.id).joinToString(","))
@@ -57,7 +71,7 @@ class ColorSchemeStore(
      * the moment an id was reused.
      */
     fun delete(id: String) {
-        if (BuiltInColorSchemes.byId(id) != null) return
+        if (isReadOnly(id)) return
         set(defKey(id), "")
         set(IDS_KEY, ids().filter { it != id }.joinToString(","))
         if (activeId() == id) setActiveId(BuiltInColorSchemes.DEFAULT_ID)
@@ -90,7 +104,7 @@ class ColorSchemeStore(
     }
 
     private fun uniqueId(base: String): String {
-        val taken = (ids() + BuiltInColorSchemes.all.map { it.id }).toSet()
+        val taken = (ids() + BuiltInColorSchemes.all.map { it.id } + ContributedColorSchemes.all.map { it.id }).toSet()
         if (base !in taken) return base
         var n = 2
         while ("$base-$n" in taken) n++
@@ -105,6 +119,13 @@ class ColorSchemeStore(
         return "$base ($n)"
     }
 
+    /** A preset or a plugin's scheme: listed, never stored, never deleted. */
+    private fun isReadOnly(id: String): Boolean =
+        BuiltInColorSchemes.byId(id) != null || BuiltInColorSchemes.keepsake(id) != null || ContributedColorSchemes.byId(id) != null
+
+    private fun keepsakeIds(): List<String> =
+        get(KEEPSAKES_KEY)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+
     private fun ids(): List<String> =
         get(IDS_KEY)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
 
@@ -114,5 +135,6 @@ class ColorSchemeStore(
         const val ACTIVE_KEY = "colorScheme.active"
         const val IDS_KEY = "colorScheme.ids"
         const val DEF_PREFIX = "colorScheme.def."
+        const val KEEPSAKES_KEY = "colorScheme.keepsakes"
     }
 }

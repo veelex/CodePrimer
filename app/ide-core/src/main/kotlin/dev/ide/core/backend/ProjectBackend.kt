@@ -9,6 +9,7 @@ import dev.ide.core.project.ImportableKind
 import dev.ide.core.project.CaprojFormat
 import dev.ide.core.project.ProjectIconLocator
 import dev.ide.core.project.ProjectPackaging
+import dev.ide.core.plugins.ProjectPlugins
 import dev.ide.model.impl.ModelPersistence
 import dev.ide.model.template.ProjectTemplate
 import dev.ide.model.template.TemplateParameter
@@ -28,6 +29,9 @@ import dev.ide.ui.backend.UiPackagedEntry
 import dev.ide.ui.backend.UiPackagedModule
 import dev.ide.ui.backend.UiProjectArchive
 import dev.ide.ui.backend.UiProjectIcon
+import dev.ide.ui.backend.UiProjectPlugin
+import dev.ide.ui.backend.UiProjectPluginCheck
+import dev.ide.ui.backend.UiProjectPluginState
 import dev.ide.ui.backend.UiOpenTab
 import dev.ide.ui.backend.UiOpenTabs
 import dev.ide.ui.backend.UiConvertResult
@@ -57,6 +61,8 @@ private const val MAX_PREVIEW_IMAGE_BYTES = 8L * 1024 * 1024
 internal fun ImportableKind.toUi(): UiProjectFolderKind = when (this) {
     ImportableKind.CODE_ASSIST -> UiProjectFolderKind.CODE_ASSIST
     ImportableKind.EXTERNAL -> UiProjectFolderKind.GRADLE
+    // Nothing to choose: imported as it is, like a CodeAssist workspace (the importer reads it in).
+    ImportableKind.ADOPTABLE -> UiProjectFolderKind.CODE_ASSIST
     ImportableKind.NONE -> UiProjectFolderKind.UNKNOWN
 }
 
@@ -111,6 +117,7 @@ internal class ProjectBackend(
     // The app storage root a file manager browses: it holds the projects folder alongside the SDK, keystore,
     // caches, and any sibling data such as a previous app version's projects.
     override fun storageRootPath(): String? = ctx.manager?.storageRoot?.toString()
+    override fun hasLegacyData(): Boolean = ctx.manager?.hasLegacyData() ?: true
 
     // Prefer the open engine's registry, but fall back to the ProjectManager's APPLICATION-scoped registry
     // so the picker's Create-Project gallery enumerates templates BEFORE any project is open.
@@ -128,7 +135,71 @@ internal class ProjectBackend(
         }
     }
 
-    override suspend fun openProject(rootPath: String): Boolean {
+    override suspend fun openProject(rootPath: String): Boolean = openProjectAt(movedProject(rootPath))
+
+    override suspend fun projectPluginCheck(rootPath: String): UiProjectPluginCheck {
+        val mgr = ctx.manager ?: return UiProjectPluginCheck()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val root = Paths.get(movedProject(rootPath))
+                if (!ModelPersistence.exists(root.toString())) return@runCatching UiProjectPluginCheck()
+                val env = mgr.env
+                val isOpen = ctx.servicesOrNull?.workspaceRoot?.let { runCatching { it.toRealPath() == root.toRealPath() }.getOrDefault(false) } == true
+                val check = ProjectPlugins.check(
+                    root = root,
+                    registry = env.platform.extensions,
+                    present = env.pluginCatalog.all.mapTo(HashSet()) { it.id },
+                    disabled = mgr.disabledPlugins(),
+                    consented = mgr.consentedPlugins(),
+                    installedExternally = env.installedPlugins.mapTo(HashSet()) { it.manifest.id },
+                    isRunning = env::isPluginRunning,
+                    takenUp = if (isOpen) {
+                        val atOpen = ctx.pluginsAtOpen
+                        { id -> atOpen[id] == env.pluginLoadGeneration(id) }
+                    } else null,
+                    workspace = runCatching { ModelPersistence.load(root.toString()) }.getOrNull(),
+                )
+                UiProjectPluginCheck(
+                    plugins = check.missing.map { UiProjectPlugin(it.id, it.name, UiProjectPluginState.valueOf(it.state.name)) },
+                    unknownModuleTypes = check.unknownModuleTypes,
+                )
+            }.getOrElse { e ->
+                log.warn("Couldn't check the plugins the project at $rootPath needs", e)
+                UiProjectPluginCheck()
+            }
+        }
+    }
+
+    override suspend fun reopenProject(): Boolean {
+        val mgr = ctx.manager ?: return false
+        val root = ctx.servicesOrNull?.workspaceRoot?.toString() ?: return false
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                // Closed first: two engines on one folder would race on its caches and index.
+                ctx.closeEngine()
+                ctx.swapEngine(mgr.open(root))
+                true
+            }.getOrElse { e ->
+                log.error("Couldn't reopen the project at $root", e)
+                false
+            }
+        }
+    }
+
+    /**
+     * [rootPath], or where that project is now when the folder that held every project has moved since the
+     * path was remembered: an iOS app's container is at a new path after every update, so the "last project"
+     * it kept names a folder that no longer exists while the project sits, untouched, under the new one.
+     */
+    private fun movedProject(rootPath: String): String {
+        val mgr = ctx.manager ?: return rootPath
+        if (ModelPersistence.exists(rootPath)) return rootPath
+        val name = Paths.get(rootPath).fileName?.toString() ?: return rootPath
+        val moved = mgr.projectsRoot.resolve(name).toString()
+        return if (moved != rootPath && ModelPersistence.exists(moved)) moved else rootPath
+    }
+
+    private suspend fun openProjectAt(rootPath: String): Boolean {
         val mgr = ctx.manager ?: return false
         return withContext(Dispatchers.IO) {
             runCatching {
@@ -199,6 +270,7 @@ internal class ProjectBackend(
                 val androidByPath = summaries.associate { it.rootPath to it.isAndroid }
                 val r = StorageUsage.report(
                     mgr.storageRoot, summaries.map { Paths.get(it.rootPath) }, mgr.sharedRoot, mgr.leftoverFolders(),
+                    mgr.pluginLeftovers().flatMap { it.paths },
                 )
                 UiStorageReport(
                     storageRootPath = r.storageRoot,
@@ -227,6 +299,10 @@ internal class ProjectBackend(
             runCatching {
                 // Removing folders, not regenerable caches: kept to the manager's own narrow test of a leftover.
                 if (id == StorageUsage.LEFTOVERS) return@runCatching mgr.deleteLeftoverFolders()
+                if (id == StorageUsage.PLUGIN_LEFTOVERS) {
+                    mgr.pluginLeftovers().forEach { mgr.deletePluginLeftover(it.id) }
+                    return@runCatching mgr.pluginLeftovers().isEmpty()
+                }
                 StorageUsage.clearCategory(id, mgr.list().map { Paths.get(it.rootPath) }, mgr.sharedRoot)
                 true
             }.getOrElse { e -> log.error("Couldn't clear storage category $id", e); false }
@@ -243,18 +319,22 @@ internal class ProjectBackend(
         StorageUsage.SDK -> "warning"
         StorageUsage.PROJECTS -> "accentStrong"
         StorageUsage.LEFTOVERS -> "error"
+        StorageUsage.PLUGIN_LEFTOVERS -> "error"
         else -> "textTertiary"
     }
 
-    // ---- Gradle compatibility mode ----
+    // ---- Compatibility mode (a model read from a foreign build system: Gradle, Amper, a plugin's) ----
 
     override fun compatibilityInfo(): UiCompatibilityInfo? {
         val svc = ctx.servicesOrNull ?: return null
         if (!svc.isCompatibilityMode()) return null
+        val buildSystem = runCatching { svc.compatibilityBuildSystemName() }.getOrDefault("Gradle")
         return UiCompatibilityInfo(
-            summary = "Opened in Gradle compatibility mode. The build scripts were read statically, not run, " +
+            summary = "Opened in $buildSystem compatibility mode. The build files were read statically, not run, " +
                 "so dependencies and versions come from what could be read; builds and dependency resolution " +
                 "may still fail.",
+            buildSystem = buildSystem,
+            canConvert = runCatching { svc.canConvertToNative() }.getOrDefault(false),
             notes = runCatching { svc.compatibilityNotes() }.getOrDefault(emptyList()),
             syncNeeded = runCatching { svc.isSyncStale() }.getOrDefault(false),
             kmpTarget = runCatching { svc.kmpTargetChoice() }
@@ -305,6 +385,11 @@ internal class ProjectBackend(
     override suspend fun convertToNative(): UiConvertResult {
         val svc = ctx.servicesOrNull ?: return UiConvertResult(false, "No project is open.")
         return withContext(Dispatchers.IO) {
+            if (!svc.canConvertToNative()) {
+                return@withContext UiConvertResult(
+                    false, "Only a Gradle project can be converted; ${svc.compatibilityBuildSystemName()} owns this one.",
+                )
+            }
             runCatching {
                 // Pure disk move + marker drop — the native model is already the source of truth, so nothing
                 // needs re-resolving or re-indexing.
@@ -500,16 +585,33 @@ internal class ProjectBackend(
             } else {
                 // Legacy v1: active index + bare paths.
                 val active = lines.firstOrNull()?.trim()?.toIntOrNull() ?: -1
-                val paths = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+                val paths = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }.map(::movedTab)
                 UiOpenTabs.ofPaths(paths, active)
             }
         }.getOrDefault(UiOpenTabs())
     }
 
+    /**
+     * A remembered tab's path, or where that file is now when the project has moved since: the part of the
+     * path after the project's folder, under the folder as it is today. Tabs are kept as absolute paths, and
+     * a project is not always where it was (an iOS app's container moves on every update; a folder is renamed
+     * or restored from a backup), which opened every remembered tab on a file that is not there.
+     */
+    private fun movedTab(path: String): String {
+        val root = ctx.servicesOrNull?.workspaceRoot ?: return path
+        val file = runCatching { Paths.get(path) }.getOrNull() ?: return path
+        if (file.startsWith(root) || Files.exists(file)) return path
+        val folder = root.fileName ?: return path
+        // A package is often named after its project, so the folder's name can come up more than once.
+        return (0..file.nameCount - 2).asSequence().filter { file.getName(it) == folder }
+            .map { root.resolve(file.subpath(it + 1, file.nameCount)) }
+            .firstOrNull { Files.exists(it) }?.toString() ?: path
+    }
+
     /** Parse one v2 tab line (`path\tcaret\tscrollLine\tviewMode`); null for a blank/pathless line. */
     private fun parseTabLine(line: String): UiOpenTab? {
         val fields = line.split('\t')
-        val path = fields.getOrNull(0)?.trim().orEmpty()
+        val path = fields.getOrNull(0)?.trim().orEmpty().let { if (it.isEmpty()) it else movedTab(it) }
         if (path.isEmpty()) return null
         return UiOpenTab(
             path = path,

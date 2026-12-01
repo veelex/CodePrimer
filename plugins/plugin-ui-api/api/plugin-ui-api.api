@@ -1,6 +1,13 @@
-# The compiled surface of io.github.tyron12233:plugin-ui-api, pinned at SPI 3.0.0.
+# The compiled surface of io.github.tyron12233:plugin-ui-api, pinned at SPI 3.10.0.
 # A plugin links against these by name and descriptor; see :spi-compat.
 # Regenerate with: ./gradlew :spi-compat:test -Dspi.updateBaselines=true
+dev/ide/plugin/ui/AppTheme
+	kind class
+	super java/lang/Object
+	ctor (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	method getId()Ljava/lang/String;
+	method getJson()Ljava/lang/String;
+	method getName()Ljava/lang/String;
 dev/ide/plugin/ui/ColorAttribute
 	kind class
 	super java/lang/Object
@@ -35,6 +42,13 @@ dev/ide/plugin/ui/ColorAttributeKeys
 	field static TEXT Ljava/lang/String;
 	field static TYPE Ljava/lang/String;
 	field static VARIABLE Ljava/lang/String;
+dev/ide/plugin/ui/ColorScheme
+	kind class
+	super java/lang/Object
+	ctor (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	method getId()Ljava/lang/String;
+	method getJson()Ljava/lang/String;
+	method getName()Ljava/lang/String;
 dev/ide/plugin/ui/EditorAnchor
 	kind interface
 dev/ide/plugin/ui/EditorAnchor$AboveLine
@@ -60,13 +74,21 @@ dev/ide/plugin/ui/EditorLanguage
 	super java/lang/Object
 	ctor (Ljava/lang/String;Ljava/util/List;Ldev/ide/plugin/ui/SyntaxStyle;Ljava/util/Set;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;I)V
 	ctor (Ljava/lang/String;Ljava/util/List;Ldev/ide/plugin/ui/SyntaxStyle;Ljava/util/Set;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	ctor (Ljava/lang/String;Ljava/util/List;Ldev/ide/plugin/ui/SyntaxStyle;Ljava/util/Set;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;ILjava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;)V
+	ctor (Ljava/lang/String;Ljava/util/List;Ldev/ide/plugin/ui/SyntaxStyle;Ljava/util/Set;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Map;ILjava/util/List;Ljava/util/Set;Ljava/util/Set;Ljava/util/List;Ljava/util/Set;Ljava/util/Set;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	method getBlockCommentClose()Ljava/lang/String;
 	method getBlockCommentOpen()Ljava/lang/String;
+	method getBlockExitWords()Ljava/util/Set;
+	method getBlockOpeners()Ljava/util/List;
+	method getDedentWords()Ljava/util/Set;
 	method getDirectivePrefix()Ljava/lang/String;
 	method getId()Ljava/lang/String;
+	method getInterpolatingPrefixes()Ljava/util/Set;
 	method getKeywords()Ljava/util/Set;
 	method getLineComment()Ljava/lang/String;
+	method getMultilineStrings()Ljava/util/List;
 	method getOrder()I
+	method getStringPrefixes()Ljava/util/Set;
 	method getSuffixes()Ljava/util/List;
 	method getSyntax()Ldev/ide/plugin/ui/SyntaxStyle;
 	method getTokenColorKeys()Ljava/util/Map;
@@ -126,8 +148,10 @@ dev/ide/plugin/ui/EditorPreview
 	kind class
 	super java/lang/Object
 	ctor (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function3;)V
+	ctor (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;ZLkotlin/jvm/functions/Function3;)V
 	method getAppliesTo()Lkotlin/jvm/functions/Function1;
 	method getContent()Lkotlin/jvm/functions/Function3;
+	method getFullScreen()Z
 	method getId()Ljava/lang/String;
 	method getTitle()Ljava/lang/String;
 dev/ide/plugin/ui/EditorPreviewContext
@@ -137,9 +161,25 @@ dev/ide/plugin/ui/EditorPreviewContext
 	method abstract getPath()Ljava/lang/String;
 	method abstract getText()Ljava/lang/String;
 	method abstract reportProblems(Ljava/util/List;)V
+	method applyEdits(Ljava/util/List;)V
+	method getCanEdit()Z
+	method getCaretOffset()I
+	method getSelectionEnd()I
+	method isSplit()Z
+	method reportRendering(Z)V
+	method select(II)V
+	method static select$default(Ldev/ide/plugin/ui/EditorPreviewContext;IIILjava/lang/Object;)V
 dev/ide/plugin/ui/EditorPreviewContext$DefaultImpls
 	kind class
 	super java/lang/Object
+	method static applyEdits(Ldev/ide/plugin/ui/EditorPreviewContext;Ljava/util/List;)V
+	method static getCanEdit(Ldev/ide/plugin/ui/EditorPreviewContext;)Z
+	method static getCaretOffset(Ldev/ide/plugin/ui/EditorPreviewContext;)I
+	method static getSelectionEnd(Ldev/ide/plugin/ui/EditorPreviewContext;)I
+	method static isSplit(Ldev/ide/plugin/ui/EditorPreviewContext;)Z
+	method static reportRendering(Ldev/ide/plugin/ui/EditorPreviewContext;Z)V
+	method static select$default(Ldev/ide/plugin/ui/EditorPreviewContext;IIILjava/lang/Object;)V
+	method static select(Ldev/ide/plugin/ui/EditorPreviewContext;II)V
 	method static service(Ldev/ide/plugin/ui/EditorPreviewContext;Ldev/ide/platform/ServiceKey;)Ljava/lang/Object;
 dev/ide/plugin/ui/EditorViewMode
 	kind class
@@ -179,6 +219,33 @@ dev/ide/plugin/ui/FileIcon
 	method getColor()J
 	method getId()Ljava/lang/String;
 	method getSuffixes()Ljava/util/List;
+dev/ide/plugin/ui/NewFileContent
+	kind class
+	super java/lang/Object
+	ctor (Ljava/lang/String;Ljava/lang/String;)V
+	method getRelativePath()Ljava/lang/String;
+	method getText()Ljava/lang/String;
+dev/ide/plugin/ui/NewFileKind
+	kind class
+	super java/lang/Object
+	ctor (Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function2;)V
+	method getFiles()Lkotlin/jvm/functions/Function2;
+	method getId()Ljava/lang/String;
+	method getLabel()Ljava/lang/String;
+dev/ide/plugin/ui/NewFileTemplate
+	kind class
+	super java/lang/Object
+	ctor (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;)V
+	ctor (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	ctor (Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;)V
+	ctor (Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	method getAppliesTo()Lkotlin/jvm/functions/Function1;
+	method getFiles()Lkotlin/jvm/functions/Function2;
+	method getIconId()Ljava/lang/String;
+	method getId()Ljava/lang/String;
+	method getKinds()Ljava/util/List;
+	method getNameLabel()Ljava/lang/String;
+	method getTitle()Ljava/lang/String;
 dev/ide/plugin/ui/Overlay
 	kind class
 	super java/lang/Object
@@ -211,12 +278,20 @@ dev/ide/plugin/ui/SyntaxStyle
 	super java/lang/Enum
 	field static C_FAMILY Ldev/ide/plugin/ui/SyntaxStyle;
 	field static HASH_COMMENT Ldev/ide/plugin/ui/SyntaxStyle;
+	field static INDENT_BLOCK Ldev/ide/plugin/ui/SyntaxStyle;
 	field static MARKDOWN Ldev/ide/plugin/ui/SyntaxStyle;
 	field static PLAIN Ldev/ide/plugin/ui/SyntaxStyle;
 	field static XML Ldev/ide/plugin/ui/SyntaxStyle;
 	method static getEntries()Lkotlin/enums/EnumEntries;
 	method static valueOf(Ljava/lang/String;)Ldev/ide/plugin/ui/SyntaxStyle;
 	method static values()[Ldev/ide/plugin/ui/SyntaxStyle;
+dev/ide/plugin/ui/TextReplacement
+	kind class
+	super java/lang/Object
+	ctor (IILjava/lang/String;)V
+	method getEnd()I
+	method getNewText()Ljava/lang/String;
+	method getStart()I
 dev/ide/plugin/ui/ToolWindow
 	kind class
 	super java/lang/Object
@@ -279,3 +354,12 @@ dev/ide/plugin/ui/UiRegistration
 	method abstract screen(Ldev/ide/plugin/ui/Screen;)Ldev/ide/plugin/ui/UiHandle;
 	method abstract toolWindow(Ldev/ide/plugin/ui/ToolWindow;)Ldev/ide/plugin/ui/UiHandle;
 	method abstract viewMode(Ldev/ide/plugin/ui/EditorViewMode;)Ldev/ide/plugin/ui/UiHandle;
+	method appTheme(Ldev/ide/plugin/ui/AppTheme;)Ldev/ide/plugin/ui/UiHandle;
+	method colorScheme(Ldev/ide/plugin/ui/ColorScheme;)Ldev/ide/plugin/ui/UiHandle;
+	method newFileTemplate(Ldev/ide/plugin/ui/NewFileTemplate;)Ldev/ide/plugin/ui/UiHandle;
+dev/ide/plugin/ui/UiRegistration$DefaultImpls
+	kind class
+	super java/lang/Object
+	method static appTheme(Ldev/ide/plugin/ui/UiRegistration;Ldev/ide/plugin/ui/AppTheme;)Ldev/ide/plugin/ui/UiHandle;
+	method static colorScheme(Ldev/ide/plugin/ui/UiRegistration;Ldev/ide/plugin/ui/ColorScheme;)Ldev/ide/plugin/ui/UiHandle;
+	method static newFileTemplate(Ldev/ide/plugin/ui/UiRegistration;Ldev/ide/plugin/ui/NewFileTemplate;)Ldev/ide/plugin/ui/UiHandle;

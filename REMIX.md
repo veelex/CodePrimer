@@ -6,25 +6,30 @@ CodeAssist is free software under the GNU General Public License v3.0 or later (
 repository. Original copyright notices are kept as they were. This is not the official CodeAssist app and
 is not affiliated with or endorsed by its author.
 
-Base: upstream `main` at commit `ee24e06` (2026-10-29).
+Base: upstream `main` at commit `547cb38` (2026-11-29, upstream 3.51.2). The fork was cut at
+`ee24e06` (3.34.0, 2026-10-29) and merged through 3.51.2 in PR #9 — see `docs/upstream-sync.md`.
 
 ## What changed from upstream
 
 **Identity, so it installs next to the official app**
 - `applicationId` is `io.github.veelex.codeprimer` (was `com.tyron.code`). The Kotlin source package
   (`dev.ide.android`) is unchanged.
-- Launcher name and user-visible text (all locales, including the agent and VCS screens) say "CodePrimer".
-  That covers the strings hardcoded in Kotlin too: the splash screen, home header, build notifications, the
-  Files-app root, toasts, import/convert messages, the first Learn lesson, and the `createdBy` stamp on exported
-  `.caproj` packages.
+- Launcher name and user-visible text (all locales, including the agent and VCS screens) say "CodePrimer", the single exception being `composeResources/values*/strings.xml`, whose values
+  say "Primer". That covers the strings hardcoded in Kotlin too: the splash screen, home header, build
+  notifications, the Files-app root, toasts, import/convert messages, the first Learn lesson, and the
+  `createdBy` stamp on exported `.caproj` packages. The Primer/CodePrimer split is unresolved on purpose —
+  settling it is a one-pass change, not something to do inside a merge (see `docs/upstream-sync.md`).
 - Deep-link scheme is `codeprimer://` (was `codeassist://`), so the two apps do not compete for the same
   links. Changed in the manifest, `StoreAuth`, and the tests that assert it.
 - Desktop bundle ID is `io.github.veelex.codeprimer.desktop`.
 
 **Upstream's accounts and services are no longer used by default**
 - Release builds use Google's AdMob *test* ads instead of the upstream author's ad units. To show real ads,
-  pass your own `-PADMOB_APP_ID`, `-PADMOB_NATIVE_UNIT_ID`, `-PADMOB_INTERSTITIAL_UNIT_ID` (and optional
-  `-PADMOB_NATIVE_UNIT_<PLACEMENT>`).
+  pass your own `-PADMOB_APP_ID`, `-PADMOB_NATIVE_UNIT_ID`, `-PADMOB_INTERSTITIAL_UNIT_ID`,
+  `-PADMOB_BANNER_UNIT_ID`, `-PADMOB_REWARDED_UNIT_ID` and optional `-PADMOB_NATIVE_UNIT_<PLACEMENT>`.
+- Since upstream 3.51.0 the build script **fails** `assembleRelease`/`bundleRelease` while the ids are still
+  the test ones, so a signed release goes out with test ads only if you say so deliberately:
+  `-Pcodeassist.testAdsInRelease=true`. The Profile variant (what this fork ships) is unaffected.
 - Supabase URL/key, the daily-challenge judge URL and the store media URL default to blank. The Projects Store
   falls back to its bundled catalog, analytics is a no-op, challenge submission is disabled, and push
   registration is inert. Point them at your own services with `-PSUPABASE_URL`, `-PSUPABASE_KEY`,
@@ -46,7 +51,7 @@ Use your own keystore (see `keystore.properties.example`). Do not reuse upstream
 
 ## Releases
 
-Releases are cut from `main` as `v<upstream base>-cp.<n>` (for example `v3.34.0-cp.1`) and published as
+Releases are cut from `main` as `v<upstream base>-cp.<n>` (for example `v3.51.2-cp.1`) and published as
 GitHub Releases only. The APK is the `profile` variant: release-like and non-debuggable, so it behaves
 like the shipped app, and signed with the release key when one is configured in CI, otherwise with the
 debug key so it installs directly. It always carries Google's **test** ad ids and no backend endpoints —

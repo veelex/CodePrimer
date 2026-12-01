@@ -4,7 +4,10 @@ import android.content.Context
 import dev.ide.android.R8ForkSupport
 import dev.ide.lang.kotlin.compile.KotlinCompileRequest
 import dev.ide.lang.kotlin.compile.KotlinCompileResult
+import dev.ide.lang.kotlin.compile.KotlinCompileWire
 import dev.ide.lang.kotlin.compile.KotlinCompilerBackend
+import dev.ide.lang.kotlin.compile.KotlinDiagnostic
+import dev.ide.lang.kotlin.compile.KotlinDiagnosticSeverity
 import dev.ide.platform.log.Log
 import dev.ide.platform.log.Logger
 import java.io.BufferedReader
@@ -36,6 +39,11 @@ import java.util.concurrent.atomic.AtomicInteger
  * device whose RAM cannot back a fork, a worker that will not start, a worker that dies mid-compile, or a
  * protocol error. After [MAX_WORKER_FAILURES] such failures the fork is abandoned for the rest of the
  * session, so a device where this cannot work pays the cost once rather than on every module.
+ *
+ * The one exception is a worker that DIES mid-compile on Android 11 or older ([ART_JIT_CRASHES]): there the
+ * cause is ART's JIT miscompiling the compiler's own code (#1748), and the in-process compiler runs that same
+ * code under the same JIT, in the build process, which it then takes down. Such a compile fails the module with
+ * that explanation instead.
  *
  * The forked VMs use the same launchers as the R8 fork, so a fork that aborts on startup is already
  * attributed to a tool VM rather than to the app by `dev.ide.platform.ForkedToolVm.isToolVmCrash`.
@@ -80,11 +88,24 @@ class ForkedKotlinCompiler(
     @Volatile
     private var forkUnusable: String? = null
 
-    override fun compile(request: KotlinCompileRequest): KotlinCompileResult {
-        if (unusableReason() != null) return fallback.compile(request)
+    /** Warm-ups holding a worker right now, so a compile that waits for one can say what it waits on. */
+    private val warmingUp = AtomicInteger()
+
+    override fun compile(request: KotlinCompileRequest): KotlinCompileResult = compile(request) {}
+
+    override fun compile(request: KotlinCompileRequest, status: (String) -> Unit): KotlinCompileResult {
+        unusableReason()?.let {
+            status("Compiling Kotlin in-process ($it)")
+            return fallback.compile(request, status)
+        }
         return withWorker(
-            onUnavailable = { fallback.compile(request) },
-            body = { worker -> worker.compile(request) },
+            status = status,
+            onUnavailable = { fallback.compile(request, status) },
+            onCrashed = { reason -> crashedResult(reason) },
+            body = { worker ->
+                status("Compiling in the Kotlin compiler VM (${worker.xmxMb} MB heap)")
+                worker.compile(request)
+            },
         )
     }
 
@@ -97,7 +118,15 @@ class ForkedKotlinCompiler(
         }
         // Starting the worker IS most of the warm-up (the VM boot and the compiler class-load); the `W`
         // command then pays the environment stand-up inside it, exactly as the in-process warm-up does.
-        withWorker(onUnavailable = { fallback.warmUp(bootClasspath) }) { worker -> worker.warmUp(bootClasspath) }
+        warmingUp.incrementAndGet()
+        try {
+            // A warm-up compiles a file too, so after a crash it is skipped rather than run in-process.
+            withWorker(status = {}, onUnavailable = { fallback.warmUp(bootClasspath) }, onCrashed = {}) { worker ->
+                worker.warmUp(bootClasspath)
+            }
+        } finally {
+            warmingUp.decrementAndGet()
+        }
     }
 
     override fun close() {
@@ -128,17 +157,28 @@ class ForkedKotlinCompiler(
      * request, and a fresh worker would only spend that long again before the in-process fallback runs it a
      * third time.
      */
-    private fun <T> withWorker(onUnavailable: () -> T, body: (Worker) -> T): T {
-        if (!slots.tryAcquire(SLOT_WAIT_SEC, TimeUnit.SECONDS)) {
-            log.warn("forked-kotlinc: no worker slot after ${SLOT_WAIT_SEC}s; compiling in-process")
-            return onUnavailable()
+    private fun <T> withWorker(
+        status: (String) -> Unit,
+        onUnavailable: () -> T,
+        /** What a call answers instead of [onUnavailable] when the worker died on a device with [ART_JIT_CRASHES]. */
+        onCrashed: (reason: String) -> T,
+        body: (Worker) -> T,
+    ): T {
+        if (!slots.tryAcquire()) {
+            val busyWith = if (warmingUp.get() > 0) "it is still warming up" else "another module is compiling"
+            status("Waiting for the Kotlin compiler VM: $busyWith")
+            if (!slots.tryAcquire(SLOT_WAIT_SEC, TimeUnit.SECONDS)) {
+                log.warn("forked-kotlinc: no worker slot after ${SLOT_WAIT_SEC}s; compiling in-process")
+                status("The Kotlin compiler VM stayed busy for ${SLOT_WAIT_SEC / 60} min; compiling in-process")
+                return onUnavailable()
+            }
         }
         try {
             var lastFailure: Throwable? = null
             for (attempt in 0 until ATTEMPTS) {
                 // Only the first attempt may reuse a pooled worker; a retry always starts a fresh VM, since
                 // the pooled one is exactly what just failed.
-                val worker = (if (attempt == 0) takeIdle() else null) ?: startWorker() ?: break
+                val worker = (if (attempt == 0) takeIdle() else null) ?: startWorker(status) ?: break
                 try {
                     val result = body(worker)
                     synchronized(idle) { idle.addLast(worker) }   // healthy: back in the pool
@@ -149,14 +189,40 @@ class ForkedKotlinCompiler(
                     if (t is WorkerTimeout) break
                     if (attempt < ATTEMPTS - 1 && forkUnusable == null) {
                         log.info("forked-kotlinc: worker lost (${t.message}); retrying on a fresh one")
+                        status("The Kotlin compiler VM stopped; retrying on a fresh one")
                     }
                 }
             }
+            if (lastFailure is WorkerDied && ART_JIT_CRASHES) {
+                // Not counted toward abandoning the fork: that would only send later modules in-process, where the
+                // same crash ends the build process. The next compile tries a fresh worker again.
+                val reason = lastFailure.message ?: "the worker exited"
+                log.warn("forked-kotlinc: worker crashed on Android ${android.os.Build.VERSION.SDK_INT} ($reason); not compiling in-process")
+                status("The Kotlin compiler VM crashed; not retrying in-process on this Android version")
+                return onCrashed(reason)
+            }
             lastFailure?.let { noteFailure(it.message ?: it.javaClass.name) }
+            status(
+                "Compiling Kotlin in-process: " +
+                    (forkUnusable ?: lastFailure?.let { if (it is WorkerTimeout) "the compiler VM stopped answering" else "the compiler VM failed" }
+                        ?: "no compiler VM could start"),
+            )
             return onUnavailable()
         } finally {
             slots.release()
         }
+    }
+
+    private fun crashedResult(reason: String): KotlinCompileResult {
+        val message = "The Kotlin compiler crashed. Android ${android.os.Build.VERSION.RELEASE}'s runtime is known to " +
+            "miscompile parts of the Kotlin compiler, and compiling in the build process instead would crash it the " +
+            "same way. Build again; if it keeps failing, please add to " +
+            "https://github.com/tyron12233/CodeAssist/issues/1748"
+        return KotlinCompileResult(
+            success = false,
+            messages = listOf("error: $message", "worker: $reason"),
+            diagnostics = listOf(KotlinDiagnostic(KotlinDiagnosticSeverity.ERROR, message)),
+        )
     }
 
     private fun takeIdle(): Worker? {
@@ -168,18 +234,26 @@ class ForkedKotlinCompiler(
     }
 
     /** Start a worker at the largest heap this device can back, stepping down the ladder. Null if none start. */
-    private fun startWorker(): Worker? {
+    private fun startWorker(status: (String) -> Unit): Worker? {
         val launcher = R8ForkSupport.launcher() ?: run { disable("no forked-VM launcher on this device"); return null }
         val requested = (maxHeapMbProvider() ?: DEFAULT_XMX_MB).coerceAtLeast(MIN_XMX_MB)
         // Drop the heaps this device's RAM visibly cannot back before trying any: a VM that cannot reserve its
         // region space ABORTS, and the OS files that abort under this package as a native crash.
+        // Where ART's JIT crashes in the compiler ([ART_JIT_CRASHES]), compiling in-process is not a fallback but
+        // the failure itself: the app's own JIT inlines through the compiler's polymorphic call sites and takes
+        // the build process down (#1748). So a device too small for the usual heaps still forks, at a heap that
+        // fits (the in-process compiler manages under the app's own ~512MB cap), because only a fork can turn
+        // JIT inlining off. A project too big for that heap fails its module with the worker-death explanation
+        // below instead of crashing the build process.
+        val ladder = if (ART_JIT_CRASHES) FALLBACK_LADDER + LOW_RAM_LADDER else FALLBACK_LADDER
         val candidates = R8ForkSupport.affordableHeaps(
-            appContext, (listOf(requested) + FALLBACK_LADDER.filter { it < requested }).distinct(),
+            appContext, (listOf(requested) + ladder.filter { it < requested }).distinct(),
         )
         if (candidates.isEmpty()) {
             disable("${R8ForkSupport.totalMemMb(appContext)}MB of device RAM can't back a Kotlin compiler VM")
             return null
         }
+        status("Starting the Kotlin compiler VM")
         for (xmx in candidates) {
             val worker = runCatching { Worker.start(launcher, xmx, workRoot, forkClasspath, log) }
                 .getOrElse {
@@ -230,6 +304,8 @@ class ForkedKotlinCompiler(
      */
     private class Worker(
         private val process: Process,
+        /** The heap this VM was started with. */
+        val xmxMb: Int,
         private val replies: LinkedBlockingQueue<String>,
         private val stderr: StderrTail,
         private val workRoot: Path,
@@ -243,9 +319,9 @@ class ForkedKotlinCompiler(
             val requestFile = workRoot.resolve("req-$id")
             val responseFile = workRoot.resolve("res-$id")
             try {
-                KotlincWire.writeRequest(request, requestFile)
+                KotlinCompileWire.writeRequest(request, requestFile)
                 send("${KotlincWorkerMain.COMPILE} $requestFile $responseFile", COMPILE_TIMEOUT_SEC)
-                return KotlincWire.readResult(responseFile)
+                return KotlinCompileWire.readResult(responseFile)
             } finally {
                 runCatching { Files.deleteIfExists(requestFile) }
                 runCatching { Files.deleteIfExists(responseFile) }
@@ -253,7 +329,7 @@ class ForkedKotlinCompiler(
         }
 
         fun warmUp(bootClasspath: List<Path>) {
-            send("${KotlincWorkerMain.WARM_UP} ${bootClasspath.joinToString(":")}", COMPILE_TIMEOUT_SEC)
+            send("${KotlincWorkerMain.WARM_UP} ${bootClasspath.joinToString(":")}", WARM_UP_TIMEOUT_SEC)
         }
 
         /**
@@ -266,7 +342,7 @@ class ForkedKotlinCompiler(
             writer.flush()
             val reply = replies.poll(timeoutSec, TimeUnit.SECONDS)
                 ?: throw WorkerTimeout("worker did not answer within ${timeoutSec}s${stderr.suffix()}")
-            if (reply == EOF) error("worker exited mid-command${stderr.suffix()}")
+            if (reply == EOF) throw WorkerDied("worker exited mid-command${stderr.suffix()}")
             if (reply != KotlincWorkerMain.DONE) error("worker replied '$reply'${stderr.suffix()}")
         }
 
@@ -305,13 +381,21 @@ class ForkedKotlinCompiler(
                     add("-Xmx${xmxMb}m")
                     add("-Djava.io.tmpdir=$tmpDir")
                     add("-Dkotlin.colors.enabled=false")
+                    // ART's JIT on Android 11 and older miscompiles the compiler's FIR code when it inlines through
+                    // an inline cache: Play's reports for 3.41.0 show calls into the heap or boot.art from JIT code
+                    // in FirJavaFacadeKt.convertJavaMethodToFir/convertJavaFieldToFir, and crashes inside
+                    // HInliner::TryInlinePolymorphicCall itself (#1748). The JIT reads -Xcompiler-option, and a
+                    // zero inline budget turns its inliner off; methods still compile, only without inlining.
+                    if (ART_JIT_CRASHES) {
+                        add("-Xcompiler-option"); add("--inline-max-code-units=0")
+                    }
                     System.getProperty("kotlinc.art.home")?.let { add("-Dkotlinc.art.home=$it") }
                 }
                 val cmd = buildList {
                     add(launcher); addAll(vmArgs)
                     add("-cp"); add(forkClasspath)
                     add(KotlincWorkerMain::class.java.name)
-                    add(KotlincWorkerMain.PROTOCOL_ARG); add(KotlincWire.PROTOCOL_VERSION.toString())
+                    add(KotlincWorkerMain.PROTOCOL_ARG); add(KotlinCompileWire.PROTOCOL_VERSION.toString())
                     add(KotlincWorkerMain.IDLE_EXIT_ARG); add(IDLE_EXIT_SEC.toString())
                 }
                 val process = ProcessBuilder(cmd).start()
@@ -327,7 +411,7 @@ class ForkedKotlinCompiler(
                     stderr.stop()
                     return null
                 }
-                return Worker(process, replies, stderr, workRoot)
+                return Worker(process, xmxMb, replies, stderr, workRoot)
             }
 
             private fun drain(reader: BufferedReader, into: LinkedBlockingQueue<String>) {
@@ -343,6 +427,9 @@ class ForkedKotlinCompiler(
 
     /** A worker that is still alive but did not reply within the command's timeout. */
     private class WorkerTimeout(message: String) : RuntimeException(message)
+
+    /** A worker whose process ended while it held a command: a crash, the OS killing it, or an abort. */
+    private class WorkerDied(message: String) : RuntimeException(message)
 
     /** Keeps the worker's stderr drained (so it can never block on a full pipe) and its tail for diagnostics. */
     private class StderrTail(reader: BufferedReader) {
@@ -379,6 +466,9 @@ class ForkedKotlinCompiler(
         const val MIN_XMX_MB = 768
         val FALLBACK_LADDER = listOf(2048, 1536, 1024, 768)
 
+        /** The extra rungs a 2-3 GB device on Android 11 or older can back (see [ART_JIT_CRASHES] in startWorker). */
+        val LOW_RAM_LADDER = listOf(512, 448, 384)
+
         /**
          * One worker by default. The win here is the warm environment, not parallelism, and a worker is
          * RESIDENT: a second one is another multi-hundred-MB working set held for the whole session, which on
@@ -398,6 +488,13 @@ class ForkedKotlinCompiler(
          */
         const val COMPILE_TIMEOUT_SEC = 3600L
 
+        /**
+         * A ceiling on the warm-up, a throwaway compile of one trivial file measured at ~2s. It holds the only
+         * worker, so a build started meanwhile waits on it: a wedged warm-up must free the worker within
+         * minutes, not after [COMPILE_TIMEOUT_SEC].
+         */
+        const val WARM_UP_TIMEOUT_SEC = 180L
+
         /** How long a compile waits for a busy pool before giving up and going in-process. */
         const val SLOT_WAIT_SEC = 900L
 
@@ -416,5 +513,14 @@ class ForkedKotlinCompiler(
 
         /** Pushed onto the reply queue when the worker's stdout reaches EOF, i.e. the process is gone. */
         const val EOF = "\u0000EOF"
+
+        /**
+         * Android 11 and older, whose ART JIT crashes in the Kotlin compiler's code (#1748). Play's 3.41.0 reports
+         * were first all API 29, nearly all 32-bit; the next days added API 30 with the same signature
+         * (HGraph::InlineInto under HInliner::TryInlinePolymorphicCall, jit-cache FirJavaFacadeKt.
+         * convertJavaMethodToFir) on 64-bit Samsung and vivo devices. The releases before (API 26-28) share that JIT;
+         * none of the reports are API 31 or newer.
+         */
+        val ART_JIT_CRASHES: Boolean = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.R
     }
 }

@@ -11,6 +11,12 @@ import kotlinx.coroutines.CoroutineDispatcher
 expect val isMobilePlatform: Boolean
 
 /**
+ * Whether `Modifier.blur` draws a blur here. Android before 12 has no render effect, and there the modifier
+ * leaves the content sharp, so a design that leans on the blur for legibility needs another way.
+ */
+expect val supportsBlur: Boolean
+
+/**
  * Whether the host gives the user a system-level "back" — the Android gesture/button.
  *
  * It exists because of what back does for free there and nowhere else: **the Android IME consumes back to
@@ -47,3 +53,19 @@ expect fun nowMillis(): Long
  * and that is exactly the part `commonMain` cannot see.
  */
 expect fun localHourOfDay(): Int
+
+/**
+ * Today's local date as `month * 100 + day` (October 31 is 1031), for date-windowed touches like the seasonal
+ * ones. Local for the same reason as [localHourOfDay]: Halloween starts at the user's midnight, not UTC's.
+ */
+expect fun localMonthDay(): Int
+
+/** Today's local year, for the same date-windowed touches as [localMonthDay] (a season that spans the new year). */
+expect fun localYear(): Int
+
+/**
+ * A calendar day given as `yyyy-MM-dd`, written the way the app's language writes dates: the weekday, month
+ * and day, or with [short] only the abbreviated month and the day. Text that is not such a date comes back
+ * unchanged.
+ */
+expect fun formatIsoDay(isoDate: String, short: Boolean = false): String

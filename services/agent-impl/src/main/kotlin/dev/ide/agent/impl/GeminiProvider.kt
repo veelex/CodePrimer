@@ -4,6 +4,7 @@ import dev.ide.agent.LlmClient
 import dev.ide.agent.LlmEffort
 import dev.ide.agent.LlmModelInfo
 import dev.ide.agent.LlmProvider
+import dev.ide.agent.ProviderCredentials
 import dev.ide.agent.LlmRequest
 import dev.ide.agent.LlmStreamEvent
 import dev.ide.agent.ProviderConfig
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.put
 class GeminiProvider(private val transport: LlmTransport) : LlmProvider {
     override val id: String = "gemini"
     override val displayName: String = "Google Gemini"
+    override val credentials: ProviderCredentials = ProviderCredentials(keyPlaceholder = "AIza...", keyUrl = "https://aistudio.google.com/apikey")
     // Flash first: it is what a free API key can actually use. Google took 2.5 Pro off the free tier entirely
     // (limit 0) and closed the 2.5 family to new projects, so a Pro default failed a fresh key's first request.
     override val models: List<LlmModelInfo> = listOf(
@@ -309,9 +311,25 @@ internal class GeminiStreamDecoder {
     var completed: Boolean = false
         private set
 
+    /** Set once the stream reported a failure, so the end of the stream does not also read as a finish. */
+    private var failed = false
+
     fun decode(data: String): List<LlmStreamEvent> {
         val json = runCatching { AgentJson.parseToJsonElement(data).asObj() }.getOrNull() ?: return emptyList()
         val out = ArrayList<LlmStreamEvent>()
+        // A failure after the 200 (an overloaded model, a quota tripped mid-stream) arrives as an `error` object in
+        // the stream; read as nothing, the turn just ended empty.
+        json["error"].asObj()?.let { err ->
+            failed = true
+            val status = err["code"].asInt()
+            val parsed = LlmErrors.parseErrorObj(status, err, null)
+            return listOf(
+                LlmStreamEvent.Failed(
+                    parsed.message,
+                    LlmHttpException(parsed.message, status, parsed.retryAfterMs, parsed.retryable, kind = parsed.kind, quota = parsed.quota),
+                ),
+            )
+        }
 
         json["usageMetadata"].asObj()?.let { usage ->
             usage["promptTokenCount"].asInt()?.let { inputTokens = it }
@@ -338,6 +356,16 @@ internal class GeminiStreamDecoder {
         }
 
         candidate?.get("finishReason").asStr()?.let {
+            // The model wrote a tool call it could not encode. Taken as an ordinary stop, the agent ended its turn
+            // mid-task with nothing said, which happens most with the small Flash models on a long tool call.
+            if (it == "MALFORMED_FUNCTION_CALL" || it == "UNEXPECTED_TOOL_CALL") {
+                failed = true
+                out += LlmStreamEvent.Failed(
+                    MALFORMED_CALL,
+                    LlmHttpException(MALFORMED_CALL, retryable = false, kind = LlmErrorKind.INVALID_REQUEST),
+                )
+                return out
+            }
             stopReason = mapStop(it)
             sawCompletion = true
         }
@@ -348,12 +376,11 @@ internal class GeminiStreamDecoder {
     fun finish(): List<LlmStreamEvent> {
         if (completed) return emptyList()
         completed = true
-        return listOf(
-            LlmStreamEvent.Usage(
-                TokenUsage((inputTokens - cacheReadTokens).coerceAtLeast(0), outputTokens, cacheReadTokens),
-            ),
-            LlmStreamEvent.Completed(if (sawCompletion) stopReason else StopReason.END_TURN),
+        val usage = LlmStreamEvent.Usage(
+            TokenUsage((inputTokens - cacheReadTokens).coerceAtLeast(0), outputTokens, cacheReadTokens),
         )
+        if (failed) return listOf(usage)
+        return listOf(usage, LlmStreamEvent.Completed(if (sawCompletion) stopReason else StopReason.END_TURN))
     }
 
     /** Gemini has no per-call id; disambiguate repeated tool names within a turn with a suffix. */
@@ -361,6 +388,11 @@ internal class GeminiStreamDecoder {
         val count = usedIds.getOrDefault(name, 0)
         usedIds[name] = count + 1
         return if (count == 0) name else "$name#$count"
+    }
+
+    private companion object {
+        const val MALFORMED_CALL = "Gemini wrote a tool call it could not finish (MALFORMED_FUNCTION_CALL). Send the " +
+            "message again, ask for the change in smaller steps, or pick a larger model."
     }
 
     private fun mapStop(s: String): StopReason = when (s) {

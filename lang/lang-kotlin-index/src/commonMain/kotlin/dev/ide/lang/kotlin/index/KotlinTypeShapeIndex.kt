@@ -21,6 +21,9 @@ import dev.ide.lang.resolve.TypeRef
 import dev.ide.platform.DataReader
 import dev.ide.platform.DataWriter
 
+/** `ACC_PUBLIC` of a class file's access flags. */
+private const val ACC_PUBLIC = 0x0001
+
 /**
  * `kotlin.typeShape` — the owner-keyed member-shape index for classpath BINARIES, the persistent backing
  * for the Kotlin backend's `membersOf`. Per `.class` it decodes the type's [TypeShape] (own members with
@@ -43,11 +46,13 @@ object KotlinTypeShapeIndex : IndexExtension<String, TypeShape> {
     // class named in a generic SIGNATURE is dot-form, `RecyclerView.Adapter` not `RecyclerView$Adapter`; v21: a
     // binary constructor records which parameters have defaults, `SpanStyle(...)`; v22: a Kotlin binary
     // constructor carries its visibility, so a `private constructor` class doesn't complete as `Foo()`; v23: Java
-    // parameter names off the LocalVariableTable when there is no MethodParameters) + the shared-codec
+    // parameter names off the LocalVariableTable when there is no MethodParameters; v24: a member extension whose
+    // receiver is the CLASS's type parameter, `fun S.applyStyle()` in `CustomStyle<S>`, names it in
+    // receiverTypeParam, so a subtype's binding reaches it) + the shared-codec
     // FORMAT, so a TypeShapeExternalizer format change invalidates this index and kotlin.builtins together (see
     // TypeShapeExternalizer.FORMAT). Both base bumps changed the stored shapes' CONTENT with no wire-format
     // change, and only a bump forces the rebuild that lets already-indexed artifacts pick the correction up.
-    override val version = 23 + TypeShapeExternalizer.FORMAT
+    override val version = 24 + TypeShapeExternalizer.FORMAT
     override val keyDescriptor: KeyDescriptor<String> = StringKeyDescriptor
     override val valueExternalizer = TypeShapeExternalizer
     override val matching = MatchingMode.PREFIX_ONLY // queried only by exact owner FQN
@@ -70,13 +75,13 @@ object KotlinTypeShapeIndex : IndexExtension<String, TypeShape> {
         // kotlin.* binary indexes for this class ([sharedMetadata]).
         sharedMetadata(input)?.let { d ->
             val fqn = d.classFqn ?: return emptyMap()
-            return mapOf(fqn to listOf(TypeShape.of(d, null)))
+            return mapOf(fqn to listOf(TypeShape.of(d, null).withPublic(classFile.accessFlags and ACC_PUBLIC != 0)))
         }
         val js = runCatching { JavaBytecode.read(classFile, null) }.getOrNull() ?: return emptyMap()
         // The consumer queries dotted FQNs (`Outer.Inner`); the entry is `Outer$Inner.class`.
         val fqn = input.unitName?.removeSuffix(".class")?.replace('/', '.')?.replace('$', '.')
             ?: return emptyMap()
-        return mapOf(fqn to listOf(TypeShape.of(js)))
+        return mapOf(fqn to listOf(TypeShape.of(js).withPublic(classFile.accessFlags and ACC_PUBLIC != 0)))
     }
 }
 
@@ -95,7 +100,7 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
      * diligently, `kotlin.builtins` now corrected). Increment FORMAT (never a per-index base) for every future
      * wire-format change here, and only ever increase it.
      */
-    const val FORMAT = 4 // 1: TypeShape.typeParameterVariances; 2: KotlinType.projection (use-site variance); 3: TypeShape.isFinalClass; 4: KotlinSymbol.isSuspend
+    const val FORMAT = 6 // 6: KotlinSymbol.contract, receiverNullable; 1: TypeShape.typeParameterVariances; 2: KotlinType.projection (use-site variance); 3: TypeShape.isFinalClass; 4: KotlinSymbol.isSuspend; 5: TypeShape.isPublic
 
     private val BINARY = SymbolOrigin(fromSource = false, file = null)
 
@@ -113,6 +118,7 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
         out.writeBoolean(value.isAbstract)
         writeStrings(out, value.sealedSubclasses)
         out.writeBoolean(value.isFinalClass)
+        out.writeBoolean(value.isPublic)
     }
 
     override fun read(inp: DataReader): TypeShape {
@@ -128,6 +134,7 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
         val isAbstract = inp.readBoolean()
         val sealedSubclasses = readStrings(inp)
         val isFinalClass = inp.readBoolean()
+        val isPublic = inp.readBoolean()
         return TypeShape(
             tps,
             bounds,
@@ -140,7 +147,8 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
             isInterface,
             isAbstract,
             sealedSubclasses,
-            isFinalClass
+            isFinalClass,
+            isPublic,
         )
     }
 
@@ -167,6 +175,8 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
         out.writeInt(s.varargParamIndex)
         out.writeInt(s.paramHasDefault.size); s.paramHasDefault.forEach { out.writeBoolean(it) }
         out.writeBoolean(s.isDeprecated)
+        out.writeUTF(s.contract ?: "")
+        out.writeBoolean(s.receiverNullable)
     }
 
     private fun readSymbol(inp: DataReader): KotlinSymbol {
@@ -192,6 +202,8 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
         val varargIdx = inp.readInt()
         val paramHasDefault = List(inp.readInt()) { inp.readBoolean() }
         val isDeprecated = inp.readBoolean()
+        val contract = inp.readUTF().ifEmpty { null }
+        val receiverNullable = inp.readBoolean()
         return KotlinSymbol(
             name = name,
             kind = kind,
@@ -216,6 +228,8 @@ object TypeShapeExternalizer : Externalizer<TypeShape> {
             isDeprecated = isDeprecated,
             varargParamIndex = varargIdx,
             paramHasDefault = paramHasDefault,
+            contract = contract,
+            receiverNullable = receiverNullable,
         )
     }
 

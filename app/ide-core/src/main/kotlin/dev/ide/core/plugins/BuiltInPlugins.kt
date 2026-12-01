@@ -1,10 +1,12 @@
 package dev.ide.core.plugins
 
+import dev.ide.ui.ext.asUiPlugin
 import dev.ide.agent.ui.AgentUiPlugin
 import dev.ide.analysis.ACTION_PROVIDER_EP
 import dev.ide.analysis.ANALYZER_EP
 import dev.ide.analysis.MODULE_ANALYSIS
 import dev.ide.analysis.QUICK_FIX_PROVIDER_EP
+import dev.ide.analysis.REANALYSIS
 import dev.ide.android.support.ANDROID_RESOURCE_REPOSITORY
 import dev.ide.android.support.AndroidAidlProvider
 import dev.ide.android.support.AndroidBuildConfigProvider
@@ -91,6 +93,7 @@ import dev.ide.core.templates.KmpLibraryTemplate
 import dev.ide.core.templates.SwingCanvasTemplate
 import dev.ide.core.templates.WeatherSampleTemplate
 import dev.ide.index.INDEX_EP
+import dev.ide.index.INDEX_QUERIES
 import dev.ide.index.SYMBOL_SEARCH
 import dev.ide.ksp.DefaultKspProcessorLoader
 import dev.ide.ksp.KspProcessorCatalog
@@ -111,6 +114,7 @@ import dev.ide.lang.java.index.JavaClassNamesIndex
 import dev.ide.lang.java.index.JavaMainIndex
 import dev.ide.lang.java.index.JavaMembersByOwnerIndex
 import dev.ide.lang.java.index.JavaMembersIndex
+import dev.ide.lang.java.index.JavaStaticMembersIndex
 import dev.ide.lang.java.index.JavaPackageTypesIndex
 import dev.ide.lang.java.index.JavaPackagesIndex
 import dev.ide.lang.java.index.JavaSourceAnnotationIndex
@@ -153,6 +157,8 @@ import dev.ide.lang.xml.lint.XmlAnalysisSupport
 import dev.ide.model.FACET_CODEC_EP
 import dev.ide.model.FacetCodecRegistry
 import dev.ide.model.FileIconRegistry
+import dev.ide.model.ANDROID_MODULES
+import dev.ide.model.MODULE_DEPENDENCIES
 import dev.ide.model.MODULE_RESOURCES
 import dev.ide.model.MODULE_SOURCES
 import dev.ide.model.ModuleTypeRegistry
@@ -230,6 +236,7 @@ object BuiltInPlugins {
         BuiltInPlugin(KotlinAnalysisPlugin()),
         BuiltInPlugin(PackageMismatchPlugin()),
         BuiltInPlugin(ManifestPermissionPlugin(env)),
+        BuiltInPlugin(MissingLibraryPlugin(env)),
         BuiltInPlugin(XmlAnalysisPlugin(env)),
         BuiltInPlugin(AndroidXmlPlugin(env)),
         BuiltInPlugin(IdeCoreServicesPlugin()),
@@ -240,6 +247,16 @@ object BuiltInPlugins {
         BuiltInPlugin(AgentPlugin(), ui = AgentUiPlugin),
         // Version control: engine facet (settings page + VcsBackend wiring) + its Compose Git UI.
         BuiltInPlugin(VcsPlugin(), ui = VcsUiPlugin),
+        // The Android layout editor: written as an INSTALLED plugin would be (engine + UI facet, the plugin SPI
+        // only), so its UI facet is the published `dev.ide.plugin.ui.UiPlugin`, adapted exactly as an installed
+        // plugin's is and resolving the host's layout services through the same lookup.
+        BuiltInPlugin(
+            dev.ide.android.layouteditor.LayoutEditorPlugin(),
+            ui = dev.ide.android.layouteditor.LayoutEditorUiPlugin.asUiPlugin(
+                dev.ide.android.layouteditor.LayoutEditorPlugin.ID,
+                env.uiServices,
+            ),
+        ),
     )
 }
 
@@ -474,6 +491,9 @@ private class KotlinSupportPlugin : Plugin {
  * + `symbol-processing-api`, so the thin runner + processors resolve those parent-first. `jdkHome` is a real
  * JDK on desktop and null on ART (where android.jar on the module's compile classpath supplies `java.*`).
  */
+/** KSP runs' own diagnostics, mirrored into the app log. */
+private val kspLog = dev.ide.platform.log.Log.logger("ksp")
+
 private class KspSupportPlugin(private val env: ApplicationEnvironment) : Plugin {
     override val manifest = PluginManifest(
         id = "ksp-support", name = "KSP Source Generation",
@@ -507,6 +527,9 @@ private class KspSupportPlugin(private val env: ApplicationEnvironment) : Plugin
                 processorOptions = { req -> catalog.optionsFor(req.classpath, req.declaredDependencies) },
                 loader = loader,
                 jdkHome = jdkHome,
+                // Also into the app log (logcat, the in-app log viewer, crash reports): a processor crash's cause
+                // chain only went to the build console, where its frames are folded away as detail.
+                log = { kspLog.info(it) },
             ),
         )
     }
@@ -586,7 +609,7 @@ private class PluginDevPlugin(private val env: ApplicationEnvironment) : Plugin 
     )
     override fun register(reg: PluginRegistration) {
         reg.contributeVia { ext, pid ->
-            ProjectTemplateRegistry(ext).register(CodeAssistPluginTemplate, pid)
+            ProjectTemplateRegistry(ext).register(CodeAssistPluginTemplate { env.hostVersion }, pid)
             // Runs the checks the loader makes, while the manifest is being edited rather than on whoever
             // installs the built plugin.
             ext.register(ANALYZER_EP, PluginManifestAnalyzer { env.hostVersion }, pid)
@@ -665,6 +688,7 @@ internal val BUILT_IN_INDEX_EXTENSIONS: List<dev.ide.index.IndexExtension<*, *>>
     JavaSourceSymbolsIndex,
     JavaMembersIndex,
     JavaMembersByOwnerIndex,
+    JavaStaticMembersIndex,
     KotlinClassNamesIndex,
     KotlinPackagesIndex,
     KotlinPackageTypesIndex,
@@ -784,6 +808,36 @@ private class ManifestPermissionPlugin(private val env: ApplicationEnvironment) 
         reg.register(
             QUICK_FIX_PROVIDER_EP,
             dev.ide.core.analysis.ManifestPermissionFixProvider { module -> env.activeEngine?.manifestFileOf(module) },
+        )
+    }
+}
+
+/**
+ * "Add library …" on an unresolved import, unknown class name or XML view tag (Java, Kotlin, XML): adds the
+ * library that provides it to the module. See [dev.ide.core.analysis.MissingLibraryFixProvider].
+ */
+private class MissingLibraryPlugin(private val env: ApplicationEnvironment) : Plugin {
+    override val manifest = PluginManifest(
+        id = "missing-library-fix",
+        name = "Missing Library Fix",
+        description = "Offers to add the library an unresolved import, class or layout tag comes from.",
+    )
+
+    override fun register(reg: PluginRegistration) {
+        reg.register(
+            QUICK_FIX_PROVIDER_EP,
+            dev.ide.core.analysis.MissingLibraryFixProvider(
+                missing = { env.activeEngine?.dependencies?.missingLibraries },
+                diagnosticsOf = { file -> env.activeEngine?.publishedDiagnostics(file).orEmpty() },
+            ),
+        )
+        // A resource read through a library's R that does not declare it: point at the R that does.
+        reg.register(
+            QUICK_FIX_PROVIDER_EP,
+            dev.ide.core.analysis.LibraryRReferenceFixProvider(
+                rClasses = { module -> env.activeEngine?.rClassesFor(module).orEmpty() },
+                ownNamespace = { module -> module.facets.get(dev.ide.android.support.AndroidFacet.KEY)?.namespace?.takeIf { it.isNotBlank() } },
+            ),
         )
     }
 }
@@ -918,6 +972,11 @@ private class IdeCoreServicesPlugin : Plugin {
         // nothing else: the alias resolves ANDROID_RESOURCE_SERVICE lazily, like every other one.
         reg.service(BUILD_CONTROL, ServiceScopeLevel.WORKSPACE) { getService(BUILD_SERVICE) }
         reg.service(SYMBOL_SEARCH, ServiceScopeLevel.WORKSPACE) { getService(SEARCH_SERVICE) }
+        // Not an alias: a query-only view over the engine's index, so a plugin can read the index it contributed
+        // (or any other) outside an analyzer, and cannot rebuild or invalidate it.
+        reg.service(INDEX_QUERIES, ServiceScopeLevel.WORKSPACE) {
+            dev.ide.core.services.IndexQueriesService(getService(ENGINE_CONTEXT).indexService)
+        }
         reg.service(MODULE_SOURCES, ServiceScopeLevel.WORKSPACE) { getService(MODULE_SERVICE) }
         reg.service(MODULE_ANALYSIS, ServiceScopeLevel.MODULE) { getService(MODULE_ANALYZERS) }
         reg.service(PROJECT_SYNC_SERVICE, ServiceScopeLevel.WORKSPACE) {
@@ -930,8 +989,22 @@ private class IdeCoreServicesPlugin : Plugin {
             AndroidResourceService(getService(ENGINE_CONTEXT))
         }
         reg.service(MODULE_RESOURCES, ServiceScopeLevel.WORKSPACE) { getService(ANDROID_RESOURCE_SERVICE) }
+        // Published only, no internal key: nothing in the engine needs this view, it reads the facets directly.
+        reg.service(MODULE_DEPENDENCIES, ServiceScopeLevel.WORKSPACE) {
+            dev.ide.core.services.ModuleDependenciesService(getService(DEPENDENCY_SERVICE))
+        }
+        reg.service(ANDROID_MODULES, ServiceScopeLevel.WORKSPACE) {
+            dev.ide.core.services.AndroidModulesService(getService(ENGINE_CONTEXT))
+        }
+        // Published only, like the two above: the engine's own callers ask the engine directly.
+        reg.service(REANALYSIS, ServiceScopeLevel.WORKSPACE) {
+            dev.ide.core.services.ReanalysisService(getService(ENGINE_CONTEXT))
+        }
+        reg.service(dev.ide.build.RUN_SETTINGS, ServiceScopeLevel.WORKSPACE) {
+            dev.ide.core.services.RunSettingsService(getService(ENGINE_CONTEXT))
+        }
         reg.service(REFACTOR_SERVICE, ServiceScopeLevel.WORKSPACE) {
-            RefactorService(getService(ENGINE_CONTEXT))
+            RefactorService(getService(ENGINE_CONTEXT), getService(KOTLIN_EDITOR_SERVICE))
         }
         reg.service(APP_RENAME_SERVICE, ServiceScopeLevel.WORKSPACE) {
             AppRenameService(getService(ENGINE_CONTEXT))

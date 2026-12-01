@@ -26,6 +26,9 @@ internal class DiagnosticsBackend(private val ctx: BackendContext) : Diagnostics
     override fun analyticsConsent(): Boolean? = ctx.analyticsConsent()
     override fun setAnalyticsConsent(granted: Boolean) = ctx.setAnalyticsConsent(granted)
     override fun track(event: String, props: Map<String, String>) = ctx.track(event, props)
+    override fun analyticsNeedsAsking(): Boolean = ctx.analyticsNeedsAsking()
+    override fun recordPerf(event: String, ms: Long, dims: Map<String, String>) = ctx.recordPerf(event, ms, dims)
+    override fun countFeature(feature: String) = ctx.countFeature(feature)
 
     override fun recentLogs(): List<UiLogEntry> = Log.recent().map { r ->
         UiLogEntry(
@@ -46,6 +49,24 @@ internal class DiagnosticsBackend(private val ctx: BackendContext) : Diagnostics
             Files.createDirectories(dir)
             val file = dir.resolve("codeassist-log-${System.currentTimeMillis()}.txt")
             file.toFile().writeText(renderLogs(Log.recent()))
+            file.toString()
+        }.getOrNull()
+    }
+
+    override suspend fun falseErrorReport(
+        path: String, text: String, startOffset: Int, endOffset: Int, message: String, severity: dev.ide.ui.backend.UiSeverity,
+    ): String? = withContext(ctx.engineDispatcher) {
+        runCatching {
+            ctx.servicesOrNull?.falseErrorReport(java.nio.file.Paths.get(path), text, startOffset, endOffset, message, severity.name)
+        }.onFailure { Log.logger("ide.report").warn("false error report failed: ${it.message}", it) }.getOrNull()
+    }
+
+    override suspend fun saveFalseErrorReport(report: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = ctx.manager?.storageRoot ?: ctx.servicesOrNull?.workspaceRoot ?: return@runCatching null
+            Files.createDirectories(dir)
+            val file = dir.resolve("codeassist-false-error-${System.currentTimeMillis()}.md")
+            file.toFile().writeText(report)
             file.toString()
         }.getOrNull()
     }

@@ -1,5 +1,10 @@
 package dev.ide.ui.screens
 
+import dev.ide.ui.LocalBackendText
+import dev.ide.ui.platform.rememberWindowFold
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.geometry.Rect
 import dev.ide.ui.components.ToolWindowFrame
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -36,6 +41,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -95,6 +102,12 @@ import dev.ide.ui.components.BuildDock
 import dev.ide.ui.components.DockBarHeight
 import dev.ide.ui.components.FileNavigator
 import dev.ide.ui.components.FileOpKind
+import dev.ide.ui.components.FileOpRequest
+import dev.ide.ui.components.TreeClipboard
+import dev.ide.ui.components.TreeFileOps
+import dev.ide.ui.backend.UiTransferKind
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import dev.ide.ui.components.fileOpPath
 import dev.ide.ui.components.ToolWindowSurface
 import dev.ide.ui.components.NewSourceLang
@@ -113,6 +126,7 @@ import dev.ide.ui.components.RightToolOverlay
 import dev.ide.ui.ext.ToolWindowAnchor
 import dev.ide.ui.ext.ToolWindowRegistry
 import dev.ide.ui.generated.resources.Res
+import dev.ide.ui.generated.resources.bookmarks_panel_title
 import dev.ide.ui.generated.resources.buildc_build
 import dev.ide.ui.generated.resources.logs_title
 import dev.ide.ui.generated.resources.run
@@ -133,6 +147,52 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 
+/**
+ * What rides on the soft keyboard while a file is being typed in: the coding-symbol bar directly above it
+ * (Settings > Editor can turn it off), and the volume keys moving the caret when the user asked for that.
+ * Shared by both layouts: a foldable or a tablet gets the wide one and types on the same soft keyboard.
+ */
+@Composable
+private fun KeyboardAccessory(state: IdeUiState, keyboardOpen: Boolean) {
+    // Volume keys move the caret while typing, when the user turned that on.
+    val takeVolumeKeys = keyboardOpen && state.active != null && state.volumeKeysMoveCaret
+    DisposableEffect(takeVolumeKeys) {
+        if (takeVolumeKeys) {
+            dev.ide.ui.platform.VolumeKeyCaret.handler = { dir ->
+                state.active?.session?.moveHorizontal(dir, select = false)
+            }
+        }
+        onDispose { dev.ide.ui.platform.VolumeKeyCaret.handler = null }
+    }
+    if (keyboardOpen && state.active != null && state.symbolBarEnabled) {
+        // Derived: the diagnostics list is replaced on every edit, and this scope should
+        // recompose only when the jump key appears or goes away.
+        val activeSession = state.active?.session
+        val hasDiagnostics by remember(activeSession) {
+            derivedStateOf { activeSession?.diagnostics?.isNotEmpty() == true }
+        }
+        EditorSymbolBar(
+            symbols = effectiveSymbolKeys(state.symbolKeys, state.active?.path),
+            onSymbol = { sym -> state.active?.session?.commitText(sym) },
+            onAction = { id -> dispatchSymbolAction(state, id) },
+            showDiagnosticJump = hasDiagnostics,
+            // No gear here — the Symbols & Macros editor lives in Settings ▸ Symbols & Macros.
+            // The dismiss key only where the platform offers no way out of the keyboard
+            // itself; Android's back already does it. See [hasSystemBack].
+            onHideKeyboard = if (hasSystemBack) null else ({ state.active?.session?.ime?.hide() }),
+            trackpad = remember(state) {
+                object : SymbolBarTrackpad {
+                    override fun begin() { state.active?.session?.beginFloatingCaret() }
+                    override fun move(columns: Float, lines: Float) {
+                        state.active?.session?.moveFloatingCaret(columns, lines)
+                    }
+                    override fun end() { state.active?.session?.endFloatingCaret() }
+                }
+            },
+        )
+    }
+}
+
 /** App-global preference marking the dock's one-shot swipe-up teaching bounce as already shown. */
 private const val DOCK_HINT_PREF = "dock.swipeHint.seen"
 
@@ -140,6 +200,11 @@ private const val DOCK_HINT_PREF = "dock.swipeHint.seen"
 /** Below this editor-area width the tool-window panes float over the editor instead of docking beside it
  *  (IntelliJ's "Undock" mode), so a phone in landscape or a narrow window keeps the editor full width. */
 private val FloatingPanesBelow = 880.dp
+/** A centre column at least this wide and [DockingHeight] tall docks its panes even below
+ *  [FloatingPanesBelow]: an unfolded foldable or a small tablet has the height a phone in landscape lacks, and
+ *  there a floating pane only hides the file being worked on. */
+private val DockingWidth = 640.dp
+private val DockingHeight = 520.dp
 /** The editor width docked panes must leave free; past it they stop growing. */
 private val MinEditorWidth = 360.dp
 
@@ -188,7 +253,7 @@ internal fun buildLeftPanels(
     onNewResource: (TreeNode) -> Unit,
     onNewImageAsset: (TreeNode) -> Unit,
     onNewSource: (String, NewSourceLang, List<PackageSegment>) -> Unit,
-    onFileOp: (TreeNode, FileOpKind) -> Unit,
+    onFileOp: (FileOpRequest) -> Unit,
     onOpenDependencies: (String?) -> Unit,
     onOpenModuleConfig: (String?) -> Unit,
     closeDrawer: () -> Unit,
@@ -222,6 +287,9 @@ internal fun buildLeftPanels(
         SidebarPanel(LeftPanelId.STRUCTURE, structureTitle, CaIcons.code, order = 30) {
             StructureOutline(state, onNavigated = closeDrawer, modifier = Modifier.fillMaxSize())
         },
+        SidebarPanel(LeftPanelId.BOOKMARKS, stringResource(Res.string.bookmarks_panel_title), CaIcons.pin, order = 35) {
+            BookmarksTodoPanel(state, onNavigated = closeDrawer, modifier = Modifier.fillMaxSize())
+        },
     )
     // The source-control panel is contributed by the version-control plugin (it registers under
     // LeftPanelId.SOURCE, so it takes this rail slot and the phone bottom-nav slot that maps to it). With the
@@ -242,6 +310,8 @@ private fun dispatchSymbolAction(state: IdeUiState, action: String) {
         CustomizationActions.MOVE_LINE_DOWN -> s.moveLines(1)
         CustomizationActions.DUPLICATE_LINE -> s.duplicateSelection()
         CustomizationActions.NEXT_PROBLEM -> s.goToDiagnostic(forward = true)
+        CustomizationActions.PASTE_HISTORY -> s.requestPasteHistory()
+        CustomizationActions.TOGGLE_BOOKMARK -> s.toggleBookmark()
     }
 }
 
@@ -256,7 +326,7 @@ private fun FilesPanelContent(
     onNewResource: (TreeNode) -> Unit,
     onNewImageAsset: (TreeNode) -> Unit,
     onNewSource: (String, NewSourceLang, List<PackageSegment>) -> Unit,
-    onFileOp: (TreeNode, FileOpKind) -> Unit,
+    onFileOp: (FileOpRequest) -> Unit,
     onOpenDependencies: (String?) -> Unit,
     onOpenModuleConfig: (String?) -> Unit,
     closeDrawer: () -> Unit,
@@ -264,6 +334,7 @@ private fun FilesPanelContent(
     val project = state.backend.project
     val fileCtxScope = rememberCoroutineScope()
     val pluginNavigator = LocalPluginNavigator.current
+    val clipboard = LocalClipboardManager.current
     FileNavigator(
         root = state.tree,
         moduleCount = project.moduleCount,
@@ -286,10 +357,10 @@ private fun FilesPanelContent(
         canExport = fileActions.canExport,
         onExport = { node -> node.filePath?.let { fileActions.exportFile(it) } },
         canModify = true,
-        onRename = { onFileOp(it, FileOpKind.Rename) },
-        onMove = { onFileOp(it, FileOpKind.Move) },
-        onCopy = { onFileOp(it, FileOpKind.Copy) },
-        onDelete = { onFileOp(it, FileOpKind.Delete) },
+        onRename = { onFileOp(FileOpRequest(it, FileOpKind.Rename)) },
+        onMove = { onFileOp(FileOpRequest(it, FileOpKind.Move)) },
+        onCopy = { onFileOp(FileOpRequest(it, FileOpKind.Copy)) },
+        onDelete = { onFileOp(FileOpRequest(it, FileOpKind.Delete)) },
         canReveal = fileActions.canReveal,
         onReveal = { node -> node.fileOpPath()?.let { fileActions.reveal(it) } },
         contextMenuFor = { node ->
@@ -309,6 +380,22 @@ private fun FilesPanelContent(
         mode = state.treeMode,
         onModeChange = { state.selectTreeMode(it) },
         expandedState = state.treeExpanded,
+        fileOps = TreeFileOps(
+            clipboard = state.fileClipboard?.let { TreeClipboard(it.paths, it.cut) },
+            onCut = state::cutToClipboard,
+            onCopy = state::copyToClipboard,
+            onPaste = state::pasteInto,
+            onClearClipboard = state::clearClipboard,
+            onDuplicate = state::duplicatePaths,
+            onMoveTo = { nodes -> nodes.firstOrNull()?.let { onFileOp(FileOpRequest(it, FileOpKind.Move, nodes)) } },
+            onCopyTo = { nodes -> nodes.firstOrNull()?.let { onFileOp(FileOpRequest(it, FileOpKind.Copy, nodes)) } },
+            onDelete = { nodes -> nodes.firstOrNull()?.let { onFileOp(FileOpRequest(it, FileOpKind.Delete, nodes)) } },
+            onDrop = { paths, dest, copy ->
+                state.requestTransfer(if (copy) UiTransferKind.Copy else UiTransferKind.Move, paths, dest)
+            },
+            onCopyText = { text -> clipboard.setText(AnnotatedString(text)) },
+            onUndo = { if (state.canUndoFileOp) state.undoLastFileOp() },
+        ),
     )
 }
 
@@ -335,7 +422,7 @@ internal fun ExpandedLayout(
     onNewResource: (TreeNode) -> Unit,
     onNewImageAsset: (TreeNode) -> Unit,
     onNewSource: (String, NewSourceLang, List<PackageSegment>) -> Unit,
-    onFileOp: (TreeNode, FileOpKind) -> Unit,
+    onFileOp: (FileOpRequest) -> Unit,
     onOpenDependencies: (String?) -> Unit,
     onOpenModuleConfig: (String?) -> Unit,
     onCloseProject: () -> Unit,
@@ -403,9 +490,9 @@ internal fun ExpandedLayout(
             Column(Modifier.fillMaxSize()) {
                 // One hairline under the bar, across the stripes too, like IntelliJ's main toolbar border. Zen mode
                 // has no bar and no stripes.
-                if (!state.zenMode) Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant))
+                ChromeFade(!state.zenMode) { Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outlineVariant)) }
                 Row(Modifier.weight(1f).fillMaxWidth()) {
-                    if (!state.zenMode) ActivityRail(
+                    RailSlide(!state.zenMode) { ActivityRail(
                         panels = leftWindows,
                         selectedId = state.shownOn(ToolWindowSide.Left),
                         onSelect = toggle,
@@ -420,17 +507,22 @@ internal fun ExpandedLayout(
                             if (pluginMoreActions.isNotEmpty()) StripeMoreMenu(moreLabel, pluginMoreActions, stripeHost)
                             RailActionItem(CaIcons.gear, settingsLabel, onClick = onOpenHub)
                         },
-                    )
+                    ) }
                     // Centre column spanning the width between the two stripes: the side panes and the editor, and
                     // the bottom pane under them. The stripes stay full-height, so the bottom group and the footer
                     // sit in the lower corner.
-                    BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                    // Zen mode took the stripes and the top bar, the only touch ways to a tool window here: a swipe
+                    // from the editor's horizontal start brings the left one back, as the phone's drawer does.
+                    val swipeOpensLeft = state.zenMode && isMobilePlatform && state.shownOn(ToolWindowSide.Left) == null
+                    BoxWithConstraints(
+                        Modifier.weight(1f).fillMaxHeight().swipeOpensStartPane(swipeOpensLeft) { state.openLeftSidebar() },
+                    ) {
                         ToolWindowPanes(state, windows, editorBody, hideSide, maxWidth, maxHeight)
                         ToolWindowDropTargets()
                     }
                     // The right stripe shows while a window docks on the right, unless the user hid it (Settings >
                     // Appearance brings it back). During a drag it shows anyway, as a place to drop on.
-                    if (!state.zenMode && ((rightWindows.isNotEmpty() && state.rightStripeVisible) || drag.dragging != null)) {
+                    RailSlide(!state.zenMode && ((rightWindows.isNotEmpty() && state.rightStripeVisible) || drag.dragging != null)) {
                         ActivityRail(
                             panels = rightWindows,
                             selectedId = state.shownOn(ToolWindowSide.Right),
@@ -445,6 +537,8 @@ internal fun ExpandedLayout(
                         )
                     }
                 }
+                // A foldable or a tablet types on the soft keyboard too: the symbol bar sits on it here as on a phone.
+                KeyboardAccessory(state, WindowInsets.ime.getBottom(LocalDensity.current) > 0)
             }
         }
         DestinationSheets(state, onOpenModuleConfig, onOpenDependencies, onToggleTheme, onOpenHub, onOpenIconManager, onCloseProject, fileActions, logsAsSheet = false)
@@ -459,7 +553,8 @@ internal fun ExpandedLayout(
  * beside the editor, bottom under them, each showing the window docked on that side.
  *
  * Below [FloatingPanesBelow] the side panes float over the editor (IntelliJ's "Undock" mode) so a phone in
- * landscape keeps the editor full width; one side at a time then. The console windows are the exception: they
+ * landscape keeps the editor full width; one side at a time then. A column that is narrower than that but
+ * tall, as on an unfolded foldable, still docks them. The console windows are the exception: they
  * stay docked beside the editor, since being watched while the code is edited is what they are for.
  */
 @Composable
@@ -475,7 +570,7 @@ private fun ToolWindowPanes(
     val rightId = state.shownOn(ToolWindowSide.Right)
     val bottomId = state.shownOn(ToolWindowSide.Bottom)
     val maximized = state.maximizedSide?.takeIf { state.shownOn(it) != null }
-    val narrow = width < FloatingPanesBelow
+    val narrow = width < FloatingPanesBelow && !(width >= DockingWidth && height >= DockingHeight)
     // Whether a side floats follows the window on it, and the last one while it animates out.
     var lastLeft by remember { mutableStateOf(leftId) }
     var lastRight by remember { mutableStateOf(rightId) }
@@ -501,8 +596,23 @@ private fun ToolWindowPanes(
     val rightUsed = if (rightDocked) state.rightPaneWidth.dp.coerceIn(MinPaneWidth, rightMax) else 0.dp
     val leftMax = if (leftFloats) (width * 0.85f).coerceAtLeast(MinPaneWidth)
         else (width - editorMin - rightUsed).coerceAtLeast(MinPaneWidth)
-    val leftW = if (maximized == ToolWindowSide.Left) width else state.leftPaneWidth.dp.coerceIn(MinPaneWidth, leftMax)
-    val rightW = if (maximized == ToolWindowSide.Right) width else state.rightPaneWidth.dp.coerceIn(MinPaneWidth, rightMax)
+    // On a foldable a docked pane ends at the fold, so the pane has one side of the hinge and the editor the
+    // other. The left pane takes it when both are docked. Dragging a splitter takes over until the posture
+    // changes.
+    val fold = rememberWindowFold()?.takeIf { it.vertical }
+    var columnBounds by remember { mutableStateOf(Rect.Zero) }
+    var paneDragged by remember(fold) { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val leftToFold = fold?.takeIf { leftDocked && !paneDragged && !columnBounds.isEmpty }
+        ?.let { with(density) { (it.left - columnBounds.left).toDp() } }
+        ?.takeIf { it >= MinPaneWidth && it <= leftMax }
+    val rightToFold = fold?.takeIf { rightDocked && !leftDocked && !paneDragged && !columnBounds.isEmpty }
+        ?.let { with(density) { (columnBounds.right - it.right).toDp() } }
+        ?.takeIf { it >= MinPaneWidth && it <= rightMax }
+    val leftW = if (maximized == ToolWindowSide.Left) width
+        else leftToFold ?: state.leftPaneWidth.dp.coerceIn(MinPaneWidth, leftMax)
+    val rightW = if (maximized == ToolWindowSide.Right) width
+        else rightToFold ?: state.rightPaneWidth.dp.coerceIn(MinPaneWidth, rightMax)
     // Below the editor: the pane leaves the editor a few lines (a phone in landscape has ~300dp here).
     val bottomMax = (height - BottomSplitterSize - MinEditorHeight).coerceAtLeast(MinBottomPaneHeight)
     val bottomH = if (maximized == ToolWindowSide.Bottom) height - BottomSplitterSize
@@ -510,10 +620,12 @@ private fun ToolWindowPanes(
     // Drag deltas accumulate onto the stored size, first pulled into range so a size saved in a larger window
     // starts moving at once instead of after the excess is dragged off.
     val onResizeLeft: ((Dp) -> Unit)? = if (maximized != null) null else ({ d ->
-        state.leftPaneWidth = state.leftPaneWidth.coerceIn(MinPaneWidth.value, leftMax.value) + d.value
+        state.leftPaneWidth = (leftToFold?.value ?: state.leftPaneWidth.coerceIn(MinPaneWidth.value, leftMax.value)) + d.value
+        paneDragged = true
     })
     val onResizeRight: ((Dp) -> Unit)? = if (maximized != null) null else ({ d ->
-        state.rightPaneWidth = state.rightPaneWidth.coerceIn(MinPaneWidth.value, rightMax.value) + d.value
+        state.rightPaneWidth = (rightToFold?.value ?: state.rightPaneWidth.coerceIn(MinPaneWidth.value, rightMax.value)) + d.value
+        paneDragged = true
     })
     val onResizeBottom: ((Dp) -> Unit)? = if (maximized != null) null else ({ d ->
         state.bottomPaneHeight = state.bottomPaneHeight.coerceIn(MinBottomPaneHeight.value, bottomMax.value) + d.value
@@ -543,7 +655,7 @@ private fun ToolWindowPanes(
             controls = if (floating) null else controls(side),
         )
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().onGloballyPositioned { columnBounds = it.boundsInWindow() }) {
         Row(Modifier.weight(1f).fillMaxWidth()) {
             if (!leftFloats && (maximized == null || maximized == ToolWindowSide.Left)) sidePane(ToolWindowSide.Left, floating = false)
             Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -683,7 +795,7 @@ internal fun CompactLayout(
     onNewResource: (TreeNode) -> Unit,
     onNewImageAsset: (TreeNode) -> Unit,
     onNewSource: (String, NewSourceLang, List<PackageSegment>) -> Unit,
-    onFileOp: (TreeNode, FileOpKind) -> Unit,
+    onFileOp: (FileOpRequest) -> Unit,
     onOpenDependencies: (String?) -> Unit,
     onOpenModuleConfig: (String?) -> Unit,
     onCloseProject: () -> Unit,
@@ -693,6 +805,11 @@ internal fun CompactLayout(
     // focus on the code being typed (the nav is one swipe/back away). The IME inset is read raw — directly,
     // not via a consuming modifier — so the app's `safeDrawing` padding doesn't zero it. Always 0 on desktop.
     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    // A plugin preview pane that asked for the whole screen, showing as the tab's only surface (Preview, not Split).
+    val fullScreenPreview = state.active?.let { a ->
+        a.viewMode == dev.ide.ui.EditorViewMode.Preview &&
+            dev.ide.ui.ext.EditorPreviewRegistry.forPath(a.path)?.fullScreen == true
+    } == true
     // The drawer's live open fraction, mirrored by the top bar's sidebar icon (its divider tracks the
     // drawer edge through a swipe). Float state written per frame; read deferred in the icon's draw.
     var navProgress by remember { mutableFloatStateOf(0f) }
@@ -765,27 +882,13 @@ internal fun CompactLayout(
                     )
                     // While the keyboard is up: a coding-symbol accessory bar sits directly above it. Off-keyboard,
                     // the dock's collapsed bar takes the slot instead.
-                    if (keyboardOpen && state.active != null) {
-                        // Derived: the diagnostics list is replaced on every edit, and this scope should
-                        // recompose only when the jump key appears or goes away.
-                        val activeSession = state.active?.session
-                        val hasDiagnostics by remember(activeSession) {
-                            derivedStateOf { activeSession?.diagnostics?.isNotEmpty() == true }
-                        }
-                        EditorSymbolBar(
-                            symbols = state.symbolKeys.ifEmpty { DEFAULT_SYMBOL_KEYS },
-                            onSymbol = { sym -> state.active?.session?.commitText(sym) },
-                            onAction = { id -> dispatchSymbolAction(state, id) },
-                            showDiagnosticJump = hasDiagnostics,
-                            // No gear here — the Symbols & Macros editor lives in Settings ▸ Symbols & Macros.
-                            // The dismiss key only where the platform offers no way out of the keyboard
-                            // itself; Android's back already does it. See [hasSystemBack].
-                            onHideKeyboard = if (hasSystemBack) null else ({ state.active?.session?.ime?.hide() }),
-                        )
-                    }
+                    KeyboardAccessory(state, keyboardOpen)
                     // Reserve the dock's collapsed-bar slot so the editor column isn't hidden behind it. Zen mode hides
                     // the bar, unless the console is pulled up.
-                    if (!keyboardOpen && !state.zenMode) androidx.compose.foundation.layout.Spacer(Modifier.height(DockBarHeight))
+                    // Room for the dock's bar, which a lesson hides (see the BuildDock below).
+                    if (!keyboardOpen && !state.zenMode && !(LocalLessonBanner.current != null && state.learnFocus) && !fullScreenPreview) {
+                        androidx.compose.foundation.layout.Spacer(Modifier.height(DockBarHeight))
+                    }
                 }
                 // The bottom nav is the collapsed face of the build dock: swipe it up (or tap its build
                 // chip / the top-bar console toggle) and it expands into the build console.
@@ -793,7 +896,10 @@ internal fun CompactLayout(
                     open = state.consoleOpen,
                     onOpenChange = { state.consoleOpen = it },
                     buildState = buildState,
-                    hidden = (keyboardOpen || state.zenMode) && !state.consoleOpen,
+                    // Hidden during a lesson too: Search / Source / AI are distractions there (and the AI would
+                    // do the exercise). The console still opens for a run; Files and Run stay in the top bar.
+                    // And while a full-screen preview pane (the layout editor's canvas) is the whole surface.
+                    hidden = (keyboardOpen || state.zenMode || (LocalLessonBanner.current != null && state.learnFocus) || fullScreenPreview) && !state.consoleOpen,
                     modifier = Modifier.align(Alignment.BottomCenter),
                     hint = dockHint,
                     onHintShown = {
@@ -809,11 +915,16 @@ internal fun CompactLayout(
                             onSelect = { state.onBottomNav(it) },
                             showSource = leftPanels.any { it.id == LeftPanelId.SOURCE },
                             rightTool = rightPrimary?.let { tw ->
-                                RightToolNavItem(actionIcon(tw.iconId), tw.title, open = state.selectedRightPanel != null) {
-                                    if (state.selectedRightPanel != null) state.selectedRightPanel = null
-                                    else state.selectRightPanel(tw.id)
-                                }
+                                RightToolNavItem(
+                                    actionIcon(tw.iconId), LocalBackendText.current.tr(tw.title), open = state.selectedRightPanel != null,
+                                    onClick = {
+                                        if (state.selectedRightPanel != null) state.selectedRightPanel = null
+                                        else state.selectRightPanel(tw.id)
+                                    },
+                                    busy = tw.busy?.invoke(state.backend) == true,
+                                )
                             },
+                            moreBadge = state.backend.notifications.unreadCount().collectAsState().value,
                         )
                     },
                 ) {
@@ -852,4 +963,28 @@ private fun Modifier.onPress(onPress: () -> Unit): Modifier = pointerInput(Unit)
             if (awaitPointerEvent(PointerEventPass.Initial).type == PointerEventType.Press) onPress()
         }
     }
+}
+
+/** A tool-window stripe sliding in from, and back out to, its edge as zen mode ends and begins. */
+@Composable
+private fun RowScope.RailSlide(visible: Boolean, content: @Composable () -> Unit) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        enter = androidx.compose.animation.expandHorizontally(tween(Motion.BASE, easing = Motion.quiet)) +
+            androidx.compose.animation.fadeIn(tween(Motion.BASE, easing = Motion.soft)),
+        exit = androidx.compose.animation.shrinkHorizontally(tween(Motion.BASE, easing = Motion.quiet)) +
+            androidx.compose.animation.fadeOut(tween(Motion.FAST, easing = Motion.soft)),
+    ) { content() }
+}
+
+/** The hairline under the top bar, fading with it. */
+@Composable
+private fun ColumnScope.ChromeFade(visible: Boolean, content: @Composable () -> Unit) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        enter = androidx.compose.animation.expandVertically(tween(Motion.BASE, easing = Motion.quiet)) +
+            androidx.compose.animation.fadeIn(tween(Motion.BASE)),
+        exit = androidx.compose.animation.shrinkVertically(tween(Motion.BASE, easing = Motion.quiet)) +
+            androidx.compose.animation.fadeOut(tween(Motion.FAST)),
+    ) { content() }
 }

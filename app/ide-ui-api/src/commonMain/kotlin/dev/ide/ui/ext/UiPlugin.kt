@@ -53,7 +53,7 @@ interface UiContributionScope {
     fun fileIcon(iconId: String, suffixes: List<String>, icon: TreeIcon): Registration
 
     /** Add a preview pane for a file kind ([EditorPreviewContribution]): the Preview/Split surface for
-     *  something the IDE's four built-in panes do not cover. */
+     *  something the IDE's built-in panes do not cover. */
     fun editorPreview(preview: EditorPreviewContribution): Registration
 
     /** Place composables at document positions in the code editor ([EditorLayerContribution]): a hover card,
@@ -66,6 +66,15 @@ interface UiContributionScope {
 
     /** Add a kind of file to the file tree's New menu ([NewFileTemplateContribution]). */
     fun newFileTemplate(template: NewFileTemplateContribution): Registration = Registration { }
+
+    /** List a whole editor color scheme beside the presets ([dev.ide.ui.theme.colors.ContributedColorSchemes]). */
+    fun colorScheme(scheme: dev.ide.ui.theme.colors.EditorColorScheme): Registration = Registration { }
+
+    /** Offer a whole app theme as an Accent choice ([dev.ide.ui.theme.colors.ContributedAppThemes]). */
+    fun appTheme(theme: dev.ide.ui.theme.colors.ContributedAppTheme): Registration = Registration { }
+
+    /** Fill a slot of the home screen's tabs ([HomeTabContribution]). */
+    fun homeTab(tab: HomeTabContribution): Registration = Registration { }
 }
 
 /**
@@ -94,15 +103,43 @@ object UiPluginHost {
     private val plugins = mutableListOf<UiPlugin>(BuiltInUiPlugin)
     private var loaded = false
 
-    /** Register an additional UI plugin. Call before [ensureLoaded]; a plugin added after is loaded on the
-     *  next (still-once) load only if nothing has loaded yet. The shell registers `IdeBackend.uiPlugins`, which
-     *  is already filtered to enabled plugins by the engine's `PluginCatalog` — so a disabled plugin never
-     *  reaches here. */
+    /** Register an additional UI plugin. Before [ensureLoaded] it is contributed with the rest; after, a NEW id
+     *  (a plugin loaded while the app runs) is contributed now, and a new facet for a known id replaces it now.
+     *  The shell registers `IdeBackend.uiPlugins`, which is already filtered to enabled plugins by the engine's
+     *  `PluginCatalog`, so a disabled plugin never reaches here. */
     fun register(plugin: UiPlugin) {
-        if (plugins.none { it.id == plugin.id }) plugins.add(plugin)
+        val known = plugins.firstOrNull { it.id == plugin.id }
+        if (known == null) {
+            plugins.add(plugin)
+            if (loaded) contribute(plugin)
+            return
+        }
+        // The same id from a NEW facet takes the old one's place. This host lives as long as the process, and
+        // the app's window does not: on Android the activity can be closed and opened again while a foreground
+        // service keeps the process, and the backend made for the new window hands out new facets, bound to
+        // its own services. Keeping the first facet left every panel resolving services through a backend
+        // that had closed its project (the layout designer then said there was no Android project open).
+        if (known !== plugin) replace(plugin.id, plugin)
     }
 
     private val failed = LinkedHashMap<String, Throwable>()
+
+    /** The ids last taken from the backend by [syncPlugins]: the ones a later sync may withdraw. */
+    private val fromBackend = LinkedHashSet<String>()
+
+    /**
+     * Make the registered plugin UI match [current], the backend's `uiPlugins` as they are now: a plugin loaded
+     * while the app runs is contributed, a new build of one replaces it, and one unloaded (turned off,
+     * uninstalled) has its UI withdrawn. Only plugins an earlier sync brought in are ever withdrawn, so the
+     * shell's own UI plugins stay. Call on the UI thread.
+     */
+    fun syncPlugins(current: List<UiPlugin>) {
+        val ids = current.mapTo(LinkedHashSet()) { it.id }
+        for (gone in fromBackend - ids) replace(gone, null)
+        current.forEach { register(it) }
+        fromBackend.clear()
+        fromBackend += ids
+    }
 
     /**
      * Contribute every registered UI plugin's UI, once per process (idempotent).
@@ -128,12 +165,32 @@ object UiPluginHost {
         return try {
             plugin.contributeUi(scope)
             failed.remove(plugin.id)
+            scopes[plugin.id] = scope
             true
         } catch (t: Throwable) {
             scope.withdraw()
             failed[plugin.id] = t
             false
         }
+    }
+
+    /** What each plugin that contributed cleanly registered, so it can be withdrawn again ([replace]). */
+    private val scopes = HashMap<String, Scope>()
+
+    /**
+     * Swap plugin [pluginId]'s UI for [replacement]'s, live: everything the old facet registered is withdrawn,
+     * and [replacement] (null for none) contributes in its place when the UI has already loaded. For the plugin
+     * sandbox's hot reload, where a new build of a plugin replaces the old one without restarting the app.
+     * Call on the UI thread, like everything that touches the registries. Returns whether [replacement]
+     * contributed cleanly (true when there is none).
+     */
+    fun replace(pluginId: String, replacement: UiPlugin?): Boolean {
+        scopes.remove(pluginId)?.withdraw()
+        plugins.removeAll { it.id == pluginId }
+        failed.remove(pluginId)
+        if (replacement == null) return true
+        plugins.add(replacement)
+        return if (loaded) contribute(replacement) else true
     }
 
     /** The UI plugins whose `contributeUi` threw during [ensureLoaded], by plugin id, with what they threw. */
@@ -169,6 +226,12 @@ object UiPluginHost {
         override fun colorAttribute(attribute: ColorAttribute): Registration =
             track(ColorAttributes.register(attribute))
 
+        override fun colorScheme(scheme: dev.ide.ui.theme.colors.EditorColorScheme): Registration =
+            track(dev.ide.ui.theme.colors.ContributedColorSchemes.register(scheme))
+
+        override fun appTheme(theme: dev.ide.ui.theme.colors.ContributedAppTheme): Registration =
+            track(dev.ide.ui.theme.colors.ContributedAppThemes.register(theme))
+
         override fun fileIcon(iconId: String, suffixes: List<String>, icon: TreeIcon): Registration {
             TreeIcons.register(iconId, icon)
             // Only the name mapping is undone: TreeIcons is a persistent lookup with nothing to unregister,
@@ -187,5 +250,7 @@ object UiPluginHost {
 
         override fun newFileTemplate(template: NewFileTemplateContribution): Registration =
             track(NewFileTemplateRegistry.register(template))
+
+        override fun homeTab(tab: HomeTabContribution): Registration = track(HomeTabRegistry.register(tab))
     }
 }

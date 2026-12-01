@@ -27,6 +27,18 @@ internal object AndroidTemplateSupport {
         help = "Lowest Android version the app supports.",
     )
 
+    /**
+     * [minSdkParam] without the levels below [floor] (what a library the template depends on requires), still
+     * defaulting to [AndroidApiLevels.DEFAULT_MIN_SDK]. Defaulting to the floor instead made new Compose and
+     * Material projects start below 26, where every library is desugared and the dex cache can't be shared
+     * between projects or filled from the pre-dexed pack.
+     */
+    fun minSdkParamFrom(floor: Int): TemplateParameter.Choice {
+        val options = minSdkParam.options.filter { it.value.toInt() >= floor }
+        val default = options.indexOfFirst { it.value.toInt() == AndroidApiLevels.DEFAULT_MIN_SDK }
+        return minSdkParam.copy(options = options, defaultIndex = default.coerceAtLeast(0))
+    }
+
     /** The targetSdk picker: the API level the app is tested/optimised against, newest by default (Play
      *  requires a current target, and an old one opts the app into compatibility behaviour). */
     val targetSdkParam = TemplateParameter.Choice(
@@ -114,6 +126,7 @@ object AndroidAppTemplate : ProjectTemplate {
                 languageLevel = scaffold.languageLevel
                 putFacet(
                     AndroidFacet(
+                        nonTransitiveRClass = true,   // AGP 8's default for new projects
                         namespace = pkg,
                         compileSdk = AndroidTemplateSupport.COMPILE_SDK,
                         minSdk = minSdk,
@@ -250,10 +263,7 @@ object MaterialYouAppTemplate : ProjectTemplate {
     override fun parameters(): List<TemplateParameter> = listOf(
         AndroidTemplateSupport.languageParam,
         // Material Components requires minSdk 23; drop the lower options the plain app template offers.
-        AndroidTemplateSupport.minSdkParam.copy(
-            options = AndroidTemplateSupport.minSdkParam.options.filter { it.value.toInt() >= AndroidTemplateSupport.MATERIAL_MIN_SDK },
-            defaultIndex = 0,
-        ),
+        AndroidTemplateSupport.minSdkParamFrom(AndroidTemplateSupport.MATERIAL_MIN_SDK),
         AndroidTemplateSupport.targetSdkParam,
     )
 
@@ -262,7 +272,7 @@ object MaterialYouAppTemplate : ProjectTemplate {
 
     override fun generate(scaffold: ProjectScaffold, args: TemplateArgs) {
         val pkg = args.packageName
-        val minSdk = args.int("minSdk", AndroidTemplateSupport.MATERIAL_MIN_SDK)
+        val minSdk = args.int("minSdk", AndroidApiLevels.DEFAULT_MIN_SDK)
         val targetSdk = args.int("targetSdk", AndroidTemplateSupport.COMPILE_SDK)
         val kotlin = AndroidTemplateSupport.isKotlin(args)
         scaffold.workspace.beginModification().apply {
@@ -274,6 +284,7 @@ object MaterialYouAppTemplate : ProjectTemplate {
                 languageLevel = scaffold.languageLevel
                 putFacet(
                     AndroidFacet(
+                        nonTransitiveRClass = true,   // AGP 8's default for new projects
                         namespace = pkg,
                         compileSdk = AndroidTemplateSupport.COMPILE_SDK,
                         minSdk = minSdk,
@@ -355,6 +366,7 @@ object MaterialYouAppTemplate : ProjectTemplate {
             <androidx.coordinatorlayout.widget.CoordinatorLayout
                 xmlns:android="http://schemas.android.com/apk/res/android"
                 xmlns:app="http://schemas.android.com/apk/res-auto"
+                android:id="@+id/main"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent">
 
@@ -383,14 +395,25 @@ object MaterialYouAppTemplate : ProjectTemplate {
                 package $pkg
 
                 import android.os.Bundle
+                import androidx.activity.enableEdgeToEdge
                 import androidx.appcompat.app.AppCompatActivity
+                import androidx.core.view.ViewCompat
+                import androidx.core.view.WindowInsetsCompat
                 import com.google.android.material.floatingactionbutton.FloatingActionButton
                 import com.google.android.material.snackbar.Snackbar
 
                 class MainActivity : AppCompatActivity() {
                     override fun onCreate(savedInstanceState: Bundle?) {
                         super.onCreate(savedInstanceState)
+                        // Android 15 and later draw the app under the system bars: this picks status bar icons
+                        // that stay readable, and the padding keeps the button clear of the navigation bar.
+                        enableEdgeToEdge()
                         setContentView(R.layout.activity_main)
+                        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main)) { v, insets ->
+                            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                            v.setPadding(bars.left, 0, bars.right, bars.bottom) // the action bar takes the top
+                            insets
+                        }
                         findViewById<FloatingActionButton>(R.id.fab).setOnClickListener { view ->
                             Snackbar.make(view, R.string.fab_clicked, Snackbar.LENGTH_SHORT).show()
                         }
@@ -406,7 +429,11 @@ object MaterialYouAppTemplate : ProjectTemplate {
 
                 import android.os.Bundle;
                 import android.view.View;
+                import androidx.activity.EdgeToEdge;
                 import androidx.appcompat.app.AppCompatActivity;
+                import androidx.core.graphics.Insets;
+                import androidx.core.view.ViewCompat;
+                import androidx.core.view.WindowInsetsCompat;
                 import com.google.android.material.floatingactionbutton.FloatingActionButton;
                 import com.google.android.material.snackbar.Snackbar;
 
@@ -414,7 +441,15 @@ object MaterialYouAppTemplate : ProjectTemplate {
                     @Override
                     protected void onCreate(Bundle savedInstanceState) {
                         super.onCreate(savedInstanceState);
+                        // Android 15 and later draw the app under the system bars: this picks status bar icons
+                        // that stay readable, and the padding keeps the button clear of the navigation bar.
+                        EdgeToEdge.enable(this);
                         setContentView(R.layout.activity_main);
+                        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
+                            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                            v.setPadding(bars.left, 0, bars.right, bars.bottom); // the action bar takes the top
+                            return insets;
+                        });
                         FloatingActionButton fab = findViewById(R.id.fab);
                         fab.setOnClickListener(new View.OnClickListener() {
                             @Override
@@ -459,6 +494,7 @@ object AndroidLibraryTemplate : ProjectTemplate {
                 languageLevel = scaffold.languageLevel
                 putFacet(
                     AndroidFacet(
+                        nonTransitiveRClass = true,   // AGP 8's default for new projects
                         namespace = pkg,
                         compileSdk = AndroidTemplateSupport.COMPILE_SDK,
                         minSdk = minSdk,

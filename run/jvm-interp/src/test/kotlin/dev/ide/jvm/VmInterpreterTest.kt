@@ -9,6 +9,9 @@ import dev.ide.jvm.fixtures.Lambdas
 import dev.ide.jvm.fixtures.Objects
 import dev.ide.jvm.fixtures.Recover
 import dev.ide.jvm.fixtures.ReflectArray
+import dev.ide.jvm.fixtures.ReflectMembers
+import dev.ide.jvm.fixtures.ReflectMethods
+import dev.ide.jvm.fixtures.ReflectProxy
 import dev.ide.jvm.fixtures.Statics
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -135,6 +138,133 @@ class VmInterpreterTest {
         // sameClass returns Z; invokeStatic yields a boolean in the interpreter's computational form (1 = true),
         // proving loadClass(name) and the class literal resolve to the SAME reflection Class.
         assertEquals(1, vm.invokeStatic(RI, "sameClass", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Z", listOf(cl, dog)))
+    }
+
+    @Test fun proxyOverAnInterpretedInterface() {
+        // Reported from a plugin's unit tests: `Proxy.newProxyInstance(…, PluginRegistration::class.java)` threw
+        // "dev.ide.jvm.reflect.dev_ide_plugin_PluginRegistration_R4 is not an interface", because an interpreted
+        // interface's class literal is a stand-in CLASS and the real Proxy was handed it.
+        val RP = "dev/ide/jvm/fixtures/ReflectProxy"
+        val str = "()Ljava/lang/String;"
+        assertEquals(ReflectProxy.routesEveryMethod(), vm.invokeStatic(RP, "routesEveryMethod", str))
+        assertEquals(ReflectProxy.delegatesThroughMethod(), vm.invokeStatic(RP, "delegatesThroughMethod", str))
+        assertEquals(ReflectProxy.mixesWithARealInterface(), vm.invokeStatic(RP, "mixesWithARealInterface", str))
+        assertEquals(ReflectProxy.exceptions(), vm.invokeStatic(RP, "exceptions", str))
+        assertEquals(ReflectProxy.misuse(), vm.invokeStatic(RP, "misuse", str))
+    }
+
+    @Test fun reflectionSeesAnInterpretedClassesMethodsAndSupertypes() {
+        // Reported as `Cannot determine correct type for matchesSafely() method.` from every hamcrest
+        // TypeSafeMatcher (and so JUnit 4's ExpectedException): the stand-in Class for an interpreted type declared
+        // only constructors and its superclass was Object, so the walk hamcrest does found nothing.
+        val RM = "dev/ide/jvm/fixtures/ReflectMethods"
+        val str = "()Ljava/lang/String;"
+        assertEquals(ReflectMethods.expectedTypes(), vm.invokeStatic(RM, "expectedTypes", str))
+        assertEquals(ReflectMethods.superChain(), vm.invokeStatic(RM, "superChain", str))
+        assertEquals(ReflectMethods.invokeVirtual(), vm.invokeStatic(RM, "invokeVirtual", str))
+        assertEquals(ReflectMethods.invokeStatic(), vm.invokeStatic(RM, "invokeStatic", "()I"))
+        assertEquals(ReflectMethods.invokeWrapsFailure(), vm.invokeStatic(RM, "invokeWrapsFailure", str))
+        assertEquals(ReflectMethods.missingMethod(), vm.invokeStatic(RM, "missingMethod", str))
+    }
+
+    /** Found running real annotation processors interpreted: kotlinpoet names a class by walking
+     *  `getEnclosingClass`, and Room builds a JavaPoet type through a constructor that class keeps private. */
+    @Test fun reflectionSeesNestingAndNonPublicConstructors() {
+        val RN = "dev/ide/jvm/fixtures/ReflectNesting"
+        val str = "()Ljava/lang/String;"
+        assertEquals(dev.ide.jvm.fixtures.ReflectNesting.nesting(), vm.invokeStatic(RN, "nesting", str))
+        assertEquals(dev.ide.jvm.fixtures.ReflectNesting.privateConstructor(), vm.invokeStatic(RN, "privateConstructor", str))
+    }
+
+    /**
+     * Reported from a phone running Javalin (and Spring Boot): `IllegalArgumentException: illegal lookupClass:
+     * class java.lang.reflect.Method`. `MethodHandles.lookup()` is caller-sensitive and was forwarded through
+     * `Method.invoke`, so the caller it saw was the reflection machinery. The lookup is the calling interpreted
+     * class's, and what it finds on an interpreted class runs in the interpreter.
+     */
+    @Test fun methodHandlesLookUpAndInvokeInterpretedMembers() {
+        val H = "dev/ide/jvm/fixtures/Handles"
+        val str = "()Ljava/lang/String;"
+        val real = dev.ide.jvm.fixtures.Handles::class.java
+        for (probe in listOf("lookupClass", "atClassInit", "findStatic", "findVirtual", "findConstructor", "platform", "missing", "unreflect", "fields", "thrown")) {
+            assertEquals(real.getMethod(probe).invoke(null), vm.invokeStatic(H, probe, str), probe)
+        }
+    }
+
+    /**
+     * The rest of what stopped Javalin once the lookup worked. Service providers and message bundles are found
+     * on the PROGRAM's classpath (the host loader, which the real `ServiceLoader` and `ResourceBundle` search,
+     * holds the IDE): SLF4J reported no binding with one on the classpath, and the servlet API failed to
+     * initialize for want of its `LocalStrings`. And a constant an interface declares is readable through a
+     * class that inherits it, where Jetty's request thread died with "no field ... on java.lang.Object".
+     */
+    @Test fun servicesBundlesAndInterfaceConstantsComeFromTheProgram() {
+        val S = "dev/ide/jvm/fixtures/Services"
+        val str = "()Ljava/lang/String;"
+        val real = dev.ide.jvm.fixtures.Services::class.java
+        val vm = Vm()
+        vm.programResources = ProgramResources { name -> real.classLoader.getResources(name).toList() }
+        for (probe in listOf("loaded", "bundle", "classBundle", "inheritedConstant")) {
+            assertEquals(real.getMethod(probe).invoke(null), vm.invokeStatic(S, probe, str), probe)
+        }
+    }
+
+    /** A `VarHandle` over an interpreted field or an array's elements: the storage is the interpreter's, so the
+     *  handle is too (see [VmVarHandle]), and its compound operations are atomic across the program's threads. */
+    @Test fun varHandlesReadAndUpdateInterpretedFieldsAndArrays() {
+        val V = "dev/ide/jvm/fixtures/VarHandles"
+        val str = "()Ljava/lang/String;"
+        val real = dev.ide.jvm.fixtures.VarHandles::class.java
+        for (probe in listOf("fields", "statics", "arrays", "contended")) {
+            assertEquals(real.getMethod(probe).invoke(null), vm.invokeStatic(V, probe, str), probe)
+        }
+    }
+
+    /** `AtomicIntegerFieldUpdater.newUpdater(Foo.class, "x")` and its long and reference siblings, over an
+     *  interpreted class's fields: the real ones look the field up on the class standing for it, which has none. */
+    @Test fun atomicFieldUpdatersUpdateInterpretedFields() {
+        val U = "dev/ide/jvm/fixtures/Updaters"
+        val str = "()Ljava/lang/String;"
+        val real = dev.ide.jvm.fixtures.Updaters::class.java
+        for (probe in listOf("ints", "longs", "references", "missing", "contended")) {
+            assertEquals(real.getMethod(probe).invoke(null), vm.invokeStatic(U, probe, str), probe)
+        }
+    }
+
+    /**
+     * A default method of a platform interface called on a lambda (`iterable.spliterator()`,
+     * `comparator.reversed()`), on a platform that can run it for a proxy and on one that cannot: there (Android)
+     * the call used to fall through to the lambda body, so Dagger's `Iterable` lambda returned its iterator
+     * where a spliterator was wanted. The second pass forces the path a phone takes.
+     */
+    @Test fun defaultMethodsOfAnInterfaceRunOnALambda() {
+        val L = "dev/ide/jvm/fixtures/LambdaDefaults"
+        val expected = dev.ide.jvm.fixtures.LambdaDefaults.onLambdas()
+        assertEquals(expected, Vm().invokeStatic(L, "onLambdas", "()Ljava/lang/String;"))
+        HostBackports.preferDefaultMethodHost = true
+        try {
+            assertEquals(expected, Vm().invokeStatic(L, "onLambdas", "()Ljava/lang/String;"))
+        } finally {
+            HostBackports.preferDefaultMethodHost = false
+        }
+    }
+
+    @Test fun reflectionOverFieldsInheritedMethodsGenericsAndAnnotations() {
+        val RM = "dev/ide/jvm/fixtures/ReflectMembers"
+        val str = "()Ljava/lang/String;"
+        for (probe in listOf("fields", "methods", "generics", "annotations")) {
+            val real = ReflectMembers::class.java.getMethod(probe).invoke(null)
+            assertEquals(real, vm.invokeStatic(RM, probe, str), probe)
+        }
+    }
+
+    @Test fun platformCodeSeesTheStandInAsBefore() {
+        // The members are mirrored for INTERPRETED callers only: a library that is not interpreted, reflecting over
+        // the class literal it was handed, still finds no methods (so a NoSuchMethodException fallback still runs).
+        val standIn = vm.classForInterpreted("dev/ide/jvm/fixtures/ReflectMethods\$Greeter")!!
+        vm.invokeStatic("dev/ide/jvm/fixtures/ReflectMethods", "invokeVirtual", "()Ljava/lang/String;")
+        assertEquals(0, standIn.declaredMethods.size)
+        assertEquals(0, standIn.declaredFields.size)
     }
 
     @Test fun staticFinalConstantsHonorConstantValueAttribute() {

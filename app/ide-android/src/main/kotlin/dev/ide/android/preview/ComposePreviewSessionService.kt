@@ -5,8 +5,10 @@ import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.res.Configuration
 import android.hardware.HardwareBuffer
+import android.view.Surface
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.runtime.Composable
@@ -58,6 +60,30 @@ class ComposePreviewSessionService : Service() {
     private val sessions = ConcurrentHashMap<Int, Session>()
     private val nextId = AtomicInteger(1)
 
+    // The main-thread heartbeat behind [IComposePreviewSession.busyFor]: a tick posted to the main thread every
+    // [HEARTBEAT_MS] while a session is open. The age of the last tick is how long the main thread has been on
+    // one task, which tells a slow first frame (ticks keep landing between compose passes) from a hung one.
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var lastMainTick = SystemClock.uptimeMillis()
+    private val heartbeatRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            lastMainTick = SystemClock.uptimeMillis()
+            if (sessions.isNotEmpty()) { mainHandler.postDelayed(this, HEARTBEAT_MS); return }
+            heartbeatRunning.set(false)
+            // A session opened between the check and the clear found the flag still set and didn't start a tick:
+            // look again now that it's clear, so that session isn't left with a frozen heartbeat.
+            if (sessions.isNotEmpty() && heartbeatRunning.compareAndSet(false, true)) mainHandler.postDelayed(this, HEARTBEAT_MS)
+        }
+    }
+
+    private fun startHeartbeat() {
+        if (heartbeatRunning.compareAndSet(false, true)) {
+            lastMainTick = SystemClock.uptimeMillis()
+            mainHandler.postDelayed(heartbeat, HEARTBEAT_MS)
+        }
+    }
+
     // Process-level caches shared across every session so reopening a preview in the same module reuses the
     // executor (which opens every dependency jar + stands up the peer-dex factory) and the parsed resources
     // (which re-parse all res XML) instead of rebuilding them on each open — the two heaviest per-open costs.
@@ -96,20 +122,37 @@ class ComposePreviewSessionService : Service() {
             sandbox: Array<out String>?,
             cb: IComposePreviewCallback?,
         ): Int = runCatching {
+            val t0 = SystemClock.elapsedRealtime()
             val memo = ComposePreviewWireCodec.DecodeMemo()
-            val lowered = ComposePreviewWireCodec.decode(File(blobFile!!).readBytes(), memo)
+            val bytes = File(blobFile!!).readBytes()
+            // An empty blob opens the session with nothing to render yet: the IDE starts it while it is still
+            // lowering, so the executor, resources and surface are ready by the time the program arrives (update).
+            val lowered = if (bytes.isEmpty()) null else ComposePreviewWireCodec.decode(bytes, memo)
+            val tDecoded = SystemClock.elapsedRealtime()
+            val executorWasCached = classpath.isNullOrEmpty() || synchronized(cacheLock) { executorCache.containsKey(fingerprint(classpath.filter { it.isNotBlank() }.map { Paths.get(it) })) }
+            val executor = cachedExecutor(classpath)
+            val tExecutor = SystemClock.elapsedRealtime()
             val id = nextId.getAndIncrement()
             val session = Session(
                 id, widthPx, heightPx, density, night, File(frameDir!!).apply { mkdirs() }, cb!!,
-                cachedExecutor(classpath),
+                executor,
                 resDirs = resRoots?.filter { it.isNotBlank() }.orEmpty(),
                 namespace = packageName?.takeIf { it.isNotBlank() },
                 wrapContent = wrapContent,
                 sandbox = sandbox?.toList().orEmpty(),
                 decodeMemo = memo,
             )
+            session.openedAt = t0
             session.start(lowered)
+            val tStarted = SystemClock.elapsedRealtime()
             sessions[id] = session
+            startHeartbeat()
+            android.util.Log.i(
+                PREVIEW_TIMING_TAG,
+                ":preview open session=$id blob=${bytes.size}B decode=${tDecoded - t0} " +
+                    "executor=${tExecutor - tDecoded}(${if (executorWasCached) "hit" else "miss"}, jars=${classpath?.size ?: 0}) " +
+                    "start=${tStarted - tExecutor}(resources=${session.resourcesMs}) total=${tStarted - t0}",
+            )
             log.info(":preview(pid=${Process.myPid()}): opened compose session $id (${widthPx}x$heightPx)")
             id
         }.getOrElse {
@@ -126,7 +169,9 @@ class ComposePreviewSessionService : Service() {
 
         override fun updateBytes(sessionId: Int, blob: ByteArray?) {
             val session = sessions[sessionId] ?: return
-            runCatching { session.update(session.decode(blob!!)) }
+            // Empty: the IDE parked this session for reuse by another preview; stop drawing until the next program.
+            if (blob == null || blob.isEmpty()) { session.clearProgram(); return }
+            runCatching { session.update(session.decode(blob)) }
                 .onFailure { log.warn("compose session $sessionId updateBytes failed", it) }
         }
 
@@ -145,6 +190,19 @@ class ComposePreviewSessionService : Service() {
         override fun close(sessionId: Int) {
             sessions.remove(sessionId)?.let { runCatching { it.close() } }
         }
+
+        override fun setPaused(sessionId: Int, paused: Boolean) {
+            sessions[sessionId]?.setPaused(paused)
+        }
+
+        override fun setOutput(sessionId: Int, surface: Surface?) {
+            val session = sessions[sessionId]
+            if (session == null) { surface?.release(); return }
+            session.setOutput(surface)
+        }
+
+        override fun busyFor(sessionId: Int): Long =
+            if (sessions.containsKey(sessionId)) (SystemClock.uptimeMillis() - lastMainTick).coerceAtLeast(0L) else -1L
     }
 
     /** Rebuild the previewed module's resource resolver from its res dirs (the IDE can't hand us the in-memory
@@ -209,6 +267,12 @@ class ComposePreviewSessionService : Service() {
         return out
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        // Before anything here can load WebView: the main process holds the default data directory.
+        PreviewWebView.isolate()
+    }
+
     override fun onBind(intent: Intent?): IBinder = binder
 
     /**
@@ -241,6 +305,9 @@ class ComposePreviewSessionService : Service() {
     private companion object {
         /** Kept small — an executor pins every dep jar's file handles; a couple of open modules is the realistic max. */
         const val EXECUTOR_CACHE_MAX = 3
+
+        /** How often the main-thread heartbeat ticks while a session is open (see [busyFor]). */
+        const val HEARTBEAT_MS = 250L
         const val RESOURCE_CACHE_MAX = 6
     }
 
@@ -290,9 +357,67 @@ class ComposePreviewSessionService : Service() {
         @Volatile private var lastPartial: String? = null
         @Volatile private var lastFindings: List<String> = emptyList()
 
-        private fun newSurface() = OffscreenComposeSurface(applicationContext, width, height, (density * 160f).toInt().coerceAtLeast(1))
+        /** Whether the IDE froze this session's animations (see [setPaused]); re-applied to a recreated surface. */
+        @Volatile private var paused = false
 
-        fun start(lowered: LoweredComposePreview) {
+        private fun newSurface() = OffscreenComposeSurface(applicationContext, width, height, (density * 160f).toInt().coerceAtLeast(1))
+            .also { it.setPaused(paused) }
+
+        /** Freeze or resume animations. Paused, the surface's frame clock stops after a couple more frames. */
+        fun setPaused(paused: Boolean) {
+            this.paused = paused
+            surface.setPaused(paused)
+        }
+
+        // The IDE's direct-render target (see setOutput). Applied to the CURRENT surface only once that surface has
+        // delivered a content frame over the callback, so its blank pre-content frames never reach the pane.
+        @Volatile private var output: Surface? = null
+        @Volatile private var outputApplied = false
+        /** Whether the CURRENT surface has delivered a content frame (reset when it is recreated or re-gated). */
+        @Volatile private var contentOnSurface = false
+        /** Whether the IDE sent [output] for the CURRENT surface's size. A resize clears it: the IDE re-sends once it
+         *  has resized the texture's buffers, so a frame never lands in buffers of the old size. */
+        @Volatile private var outputConfirmed = false
+
+        fun setOutput(newOutput: Surface?) {
+            val old = output
+            output = newOutput
+            outputApplied = false
+            outputConfirmed = newOutput != null
+            if (newOutput == null) surface.setOutput(null)
+            else if (contentOnSurface) applyOutput()
+            // The previous Surface object is our own parcelled copy: release it (the IDE owns the real one).
+            if (old != null && old !== newOutput) surface.postToMain { runCatching { old.release() } }
+        }
+
+        /** Point the current surface at [output] if it isn't yet. Safe from any thread. */
+        private fun applyOutput() {
+            val target = output ?: return
+            if (outputApplied || !outputConfirmed) return
+            outputApplied = true
+            surface.setOutput(target)
+        }
+
+        /** When [open] began (elapsed realtime), for the first-frame timing line; 0 when not opened through it. */
+        @Volatile var openedAt = 0L
+        /** How long [start] spent getting the resource resolver (a parse on a cache miss). */
+        @Volatile var resourcesMs = 0L
+
+        /** Log the first frame's time since [open] began, once. */
+        /** [seq] when the first program arrived in a session opened without one, so its first frame is timed. */
+        @Volatile private var seqAtProgram = 0L
+
+        private fun timeFirstFrame(s: Long) {
+            if (s == seqAtProgram + 1 && openedAt != 0L) {
+                android.util.Log.i(PREVIEW_TIMING_TAG, ":preview first frame session=$id after=${SystemClock.elapsedRealtime() - openedAt}")
+            }
+        }
+
+        /** Whether a program has arrived: a session opened ahead of it streams nothing until then. */
+        @Volatile private var hasProgram = false
+
+        fun start(lowered: LoweredComposePreview?) {
+            hasProgram = lowered != null
             programState.value = lowered
             nightState.value = night
             // A (re)start rebuilds the surface/composition, so re-report the content size on the next measure even
@@ -300,7 +425,9 @@ class ComposePreviewSessionService : Service() {
             lastContentW = -1; lastContentH = -1
             // Project resource resolver (night baked in), served from the process cache on a re-open; mirrors the
             // in-process host.
+            val tRes = SystemClock.elapsedRealtime()
             currentResources = cachedResources(resDirs, namespace, density, night)
+            resourcesMs = SystemClock.elapsedRealtime() - tRes
             // Zero-copy when the platform supports it (API 29+): stream the GPU HardwareBuffer; else the raw bytes.
             if (surface.hardwareAccelerated) {
                 surface.onHardwareFrame = { hb, w, h -> pushHardwareFrame(hb, w, h) }
@@ -315,8 +442,9 @@ class ComposePreviewSessionService : Service() {
                     // key(nightNow): a night toggle cleanly remounts this subtree (fresh renderer + cfg + the
                     // night-matched resources read below) on the SAME surface — no VirtualDisplay/Presentation
                     // teardown. A program edit (same night) does NOT remount, so the renderer stays stable and its
-                    // live-edit identity-diff preserves remembered state.
-                    key(nightNow) {
+                    // live-edit identity-diff preserves remembered state. The entry's name is in the key too, so a
+                    // session reused for ANOTHER preview starts that one from fresh state instead of inheriting slots.
+                    key(nightNow, p.entry.name) {
                         // Force the requested night scheme so a theme reading isSystemInDarkTheme() renders Light
                         // or Dark to match the surface's Night toggle (mirrors AndroidComposePreviewHost).
                         val base = LocalConfiguration.current
@@ -370,10 +498,38 @@ class ComposePreviewSessionService : Service() {
             }
         }
 
+        /** Draw nothing (and stream nothing) until the next [update], which then times its first frame afresh. */
+        fun clearProgram() {
+            surface.postToMain {
+                hasProgram = false
+                programState.value = null
+            }
+        }
+
         fun update(lowered: LoweredComposePreview) {
             // Non-blocking: post the state write, don't wait for the render thread. update() is a oneway AIDL call,
             // but even so, blocking this binder thread on a saturated main thread pins a binder-pool slot.
-            surface.postToMain { programState.value = lowered }
+            surface.postToMain {
+                val previous = programState.value
+                if (previous == null) {
+                    // The session was opened ahead of its program, so the surface has only drawn nothing so far:
+                    // wait for this program's first draw before streaming, and time the first frame from here.
+                    surface.rearmContentGate()
+                    // Back to streaming until this program's first content frame (then the output is re-applied).
+                    contentOnSurface = false
+                    if (outputApplied) { outputApplied = false; surface.setOutput(null) }
+                    openedAt = SystemClock.elapsedRealtime()
+                    seqAtProgram = seq.get()
+                    hasProgram = true
+                }
+                if (previous == null || previous.entry.name != lowered.entry.name) {
+                    // A different preview in the same session: report its size even if it matches the last one.
+                    lastContentW = -1; lastContentH = -1
+                }
+                programState.value = lowered
+            }
+            // Paused: still show the edit (queued after the state write, so the frame it lets through has it).
+            surface.renderOneFrame()
         }
 
         fun dispatchTouch(action: Int, x: Float, y: Float, pointerId: Int) {
@@ -392,6 +548,9 @@ class ComposePreviewSessionService : Service() {
                 // The ImageReader/VirtualDisplay are fixed-size, so a dimension change must recreate the surface
                 // (the composition restarts — matches the old behavior).
                 runCatching { surface.close() }
+                contentOnSurface = false
+                outputApplied = false
+                outputConfirmed = false
                 surface = newSurface()
                 start(current)
             } else if (newNight != nightState.value) {
@@ -399,11 +558,13 @@ class ComposePreviewSessionService : Service() {
                 // the `key(night)` subtree remounts + re-renders in place — no teardown, no spinner flash.
                 currentResources = cachedResources(resDirs, namespace, density, newNight)
                 surface.postToMain { nightState.value = newNight }
+                surface.renderOneFrame()
             }
         }
 
         fun close() {
             runCatching { surface.close() }
+            output?.let { o -> output = null; runCatching { o.release() } }
             // The executor is owned by [executorCache] (shared across sessions) — do NOT close it here; eviction
             // or [onDestroy] does. Closing it would pull the jars out from under a concurrent session on the same
             // classpath.
@@ -423,21 +584,29 @@ class ComposePreviewSessionService : Service() {
         }
 
         private fun pushFrame(frame: OffscreenComposeSurface.Frame) {
+            if (!hasProgram) return // an empty session's blank frame is not the preview
             val s = seq.incrementAndGet()
+            timeFirstFrame(s)
             val f = File(frameDir, "frame-$s.px")
             runCatching {
                 // The frame is already the raw RGBA bytes — write them straight out (no ByteBuffer/int conversion).
                 f.outputStream().use { it.write(frame.bytes) }
                 cb.onFrame(f.path, frame.width, frame.height, s)
             }.onFailure { log.warn("compose session $id frame push failed", it) }
+            contentOnSurface = true
+            applyOutput()
         }
 
         /** Zero-copy: hand the GPU HardwareBuffer straight to the IDE over the oneway callback (which dups the
          *  dmabuf fd during the transaction), so no pixels are read back or written to disk. */
         private fun pushHardwareFrame(hb: HardwareBuffer, w: Int, h: Int) {
+            if (!hasProgram) return // an empty session's blank frame is not the preview
             val s = seq.incrementAndGet()
+            timeFirstFrame(s)
             runCatching { cb.onFrameBuffer(hb, w, h, s) }
                 .onFailure { log.warn("compose session $id hardware frame push failed", it) }
+            contentOnSurface = true
+            applyOutput()
         }
 
         /**

@@ -35,6 +35,16 @@ class KotlinBytecodeTest {
 
     private fun call(name: String, desc: String, vararg args: Any?): Any? = vm.invokeStatic(KFX, name, desc, args.toList())
 
+    /** `Foo::class.qualifiedName` names the interpreted class, not the generated class standing for it. An
+     *  annotation processor finds its annotation by this name. */
+    @Test fun kotlinClassNamesAreTheInterpretedClasses() {
+        assertEquals(dev.ide.jvm.kfixtures.kotlinClassNames(), vm.invokeStatic("dev/ide/jvm/kfixtures/KClassNamesKt", "kotlinClassNames", "()Ljava/lang/String;"))
+    }
+
+    @Test fun proxyFakesAnInterpretedKotlinInterface() {
+        assertEquals(dev.ide.jvm.kfixtures.kotlinProxyFake(), vm.invokeStatic("dev/ide/jvm/kfixtures/KProxyKt", "kotlinProxyFake", "()Ljava/lang/String;"))
+    }
+
     /**
      * A `boolean`/`byte`/`char`/`short`-returning lambda linked via `LambdaMetafactory` (its impl returns the
      * primitive, adapted to the erased `Function0.invoke():Object`) must box to ITS OWN wrapper when its result
@@ -110,5 +120,20 @@ class KotlinBytecodeTest {
         assertEquals(tierValueOfName(), call("tierValueOfName", "()Ljava/lang/String;"))
         assertEquals(tierMapText(), call("tierMapText", "()Ljava/lang/String;"))
         assertEquals(tierSortedText(), call("tierSortedText", "()Ljava/lang/String;"))
+    }
+
+    @Test
+    fun aVarargOfLambdasCrossesTheBridgeAsRealFunctions() {
+        assertEquals(dev.ide.jvm.kfixtures.sortedByTwoSelectors(), call("sortedByTwoSelectors", "()Ljava/lang/String;"))
+        assertEquals(
+            dev.ide.jvm.kfixtures.selectorsSurviveTheCrossing(),
+            call("selectorsSurviveTheCrossing", "()Ljava/lang/String;"),
+        )
+    }
+
+    @Test
+    fun interpretedObjectsInStringTemplatesUseTheirToString() {
+        assertEquals(dev.ide.jvm.kfixtures.tierInTemplate(), call("tierInTemplate", "()Ljava/lang/String;"))
+        assertEquals(dev.ide.jvm.kfixtures.pointInTemplate(3, 4), call("pointInTemplate", "(II)Ljava/lang/String;", 3, 4))
     }
 }

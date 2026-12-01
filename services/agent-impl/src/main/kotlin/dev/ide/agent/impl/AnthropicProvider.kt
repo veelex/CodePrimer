@@ -6,6 +6,7 @@ import dev.ide.agent.LlmEffort
 import dev.ide.agent.LlmMessage
 import dev.ide.agent.LlmModelInfo
 import dev.ide.agent.LlmProvider
+import dev.ide.agent.ProviderCredentials
 import dev.ide.agent.LlmRequest
 import dev.ide.agent.LlmRole
 import dev.ide.agent.LlmStreamEvent
@@ -14,6 +15,7 @@ import dev.ide.agent.StopReason
 import dev.ide.agent.TokenUsage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -27,9 +29,14 @@ import kotlinx.serialization.json.put
  * thinking and tools, and decodes the content-block SSE stream into [LlmStreamEvent]s. Thinking blocks are
  * echoed back with their signatures on later turns, as the API requires when a turn also calls a tool.
  */
-class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
+class AnthropicProvider(
+    private val transport: LlmTransport,
+    /** Sent with every request on top of the API's own headers (a proxy's capability flags). */
+    private val extraHeaders: Map<String, String> = emptyMap(),
+) : LlmProvider {
     override val id: String = "anthropic"
     override val displayName: String = "Anthropic (Claude)"
+    override val credentials: ProviderCredentials = ProviderCredentials(keyPlaceholder = "sk-ant-...", keyUrl = "https://console.anthropic.com/settings/keys")
     override val models: List<LlmModelInfo> = listOf(
         LlmModelInfo("claude-opus-5", "Claude Opus 5", supportsThinking = true),
         LlmModelInfo("claude-opus-4-8", "Claude Opus 4.8", supportsThinking = true),
@@ -39,20 +46,47 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
     override val defaultModel: String = "claude-opus-5"
     override val managesContext: Boolean = true
 
+    /**
+     * Set once the API has refused this tool set's strict schemas as too large to compile. Strict mode is an
+     * optimization (it saves the round trip a malformed call costs), so from then on the tools go out plain
+     * rather than failing every request the same way.
+     */
+    @Volatile
+    private var strictRefused = false
+
     override fun client(config: ProviderConfig): LlmClient = LlmClient { request ->
+        flow {
+            val strict = !strictRefused
+            var refused = false
+            stream(sseRequest(config, request, strict)).collect { event ->
+                // The refusal arrives before anything else, so nothing of this attempt has reached the caller.
+                if (strict && !refused && event is LlmStreamEvent.Failed && strictSchemaRefused(event.message)) {
+                    refused = true
+                } else if (!refused) {
+                    emit(event)
+                }
+            }
+            if (refused) {
+                strictRefused = true
+                emitAll(stream(sseRequest(config, request, strict = false)))
+            }
+        }
+    }
+
+    private fun sseRequest(config: ProviderConfig, request: LlmRequest, strict: Boolean): SseRequest {
         val base = config.baseUrl?.trimEnd('/') ?: DEFAULT_BASE
-        val sse = SseRequest(
+        return SseRequest(
             url = "$base/v1/messages",
             headers = buildMap {
                 put("x-api-key", config.apiKey)
                 put("anthropic-version", ANTHROPIC_VERSION)
                 put("content-type", "application/json")
                 betaHeader(request)?.let { put("anthropic-beta", it) }
+                putAll(extraHeaders)
             },
-            jsonBody = buildBody(request),
+            jsonBody = buildBody(request, strict),
             caCertificatePem = config.caCertificatePem,
         )
-        stream(sse)
     }
 
     override suspend fun listModels(config: ProviderConfig): List<LlmModelInfo> = runCatching {
@@ -87,7 +121,7 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
     private fun modelSupportsThinking(model: String): Boolean =
         models.firstOrNull { it.id == model }?.supportsThinking ?: true
 
-    private fun buildBody(request: LlmRequest): String = buildJsonObject {
+    private fun buildBody(request: LlmRequest, strict: Boolean): String = buildJsonObject {
         put("model", request.model)
         put("max_tokens", request.maxTokens)
         put("stream", true)
@@ -102,7 +136,7 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
         effortLevel(request.effort)?.let { level ->
             put("output_config", buildJsonObject { put("effort", level) })
         }
-        val toolsArray = toolBlocks(request.tools, request.webSearch)
+        val toolsArray = toolBlocks(request.tools, request.webSearch, strict)
         if (toolsArray.isNotEmpty()) put("tools", toolsArray)
         put("context_management", contextManagement(request.webSearch))
         put("messages", cacheLastBlock(messages(request.messages, request.model)))
@@ -157,8 +191,9 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
      * never sees it as a client tool call, and the stream decoder simply ignores its `server_tool_use` /
      * `web_search_tool_result` blocks). A cache breakpoint on the last entry caches the whole tool block.
      */
-    private fun toolBlocks(tools: List<dev.ide.agent.ToolSpec>, webSearch: Boolean): JsonArray {
+    private fun toolBlocks(tools: List<dev.ide.agent.ToolSpec>, webSearch: Boolean, strictMode: Boolean): JsonArray {
         val blocks = ArrayList<JsonObject>(tools.size + 1)
+        val strict = if (strictMode) strictToolNames(tools) else emptySet()
         tools.forEach { spec ->
             blocks += buildJsonObject {
                 put("name", spec.name)
@@ -166,8 +201,8 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
                 put("input_schema", AgentJson.parseToJsonElement(spec.parameters))
                 // ToolSchemaBuilder already emits additionalProperties:false plus a required list, which is
                 // what strict mode needs. It guarantees the arguments validate, so a malformed call can no
-                // longer cost a whole extra round trip to discover and correct.
-                put("strict", true)
+                // longer cost a whole extra round trip to discover and correct. Capped: see [strictToolNames].
+                if (spec.name in strict) put("strict", true)
             }
         }
         if (webSearch) {
@@ -189,14 +224,25 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
      * request that changes every turn — putting the breakpoint before it keeps the cached prefix stable.
      */
     private fun cacheLastBlock(messages: JsonArray): JsonArray {
-        val index = messages.indexOfLast { (it as? JsonObject)?.get("role").asStr() != "system" }
-        if (index < 0) return messages
-        val msg = messages[index] as? JsonObject ?: return messages
-        val content = msg["content"] as? JsonArray ?: return messages
-        val lastBlock = content.lastOrNull() as? JsonObject ?: return messages
-        val newContent = JsonArray(content.dropLast(1) + JsonObject(lastBlock + ("cache_control" to ephemeral())))
-        return JsonArray(messages.mapIndexed { i, m -> if (i == index) JsonObject(msg + ("content" to newContent)) else m })
+        // The newest block that is not per-step operator state: not a system message, and not a folded
+        // `<system-reminder>` (the fallback form of one). The reminder moves to the newest user turn on every step,
+        // so a breakpoint on it would cache a prefix the next step no longer has, and every step would re-write
+        // the whole conversation to the cache instead of reading it back.
+        for (index in messages.indices.reversed()) {
+            val msg = messages[index] as? JsonObject ?: continue
+            if (msg["role"].asStr() == "system") continue
+            val content = msg["content"] as? JsonArray ?: continue
+            val target = content.indexOfLast { block -> !isReminder(block) }
+            if (target < 0) continue
+            val block = content[target] as? JsonObject ?: return messages
+            val newContent = JsonArray(content.mapIndexed { i, b -> if (i == target) JsonObject(block + ("cache_control" to ephemeral())) else b })
+            return JsonArray(messages.mapIndexed { i, m -> if (i == index) JsonObject(msg + ("content" to newContent)) else m })
+        }
+        return messages
     }
+
+    private fun isReminder(block: kotlinx.serialization.json.JsonElement): Boolean =
+        (block as? JsonObject)?.get("text").asStr()?.startsWith(REMINDER_OPEN) == true
 
     /**
      * A cache breakpoint. The default 5-minute TTL is right for the conversation tail, which is re-sent within
@@ -242,7 +288,12 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
             val m = messages[i]
             when (m.role) {
                 LlmRole.SYSTEM -> {
-                    addSystemMessage(out, plainText(m.content), model)
+                    // The API takes a mid-conversation system message only as the last entry or before the
+                    // model's turn. One left before a user message (its turn failed) is folded into the user
+                    // turn ahead of it instead, which renders the same way on every request.
+                    val next = messages.getOrNull(i + 1)?.role
+                    val standalone = next == null || next == LlmRole.ASSISTANT
+                    addSystemMessage(out, plainText(m.content), model, standalone)
                     i++
                 }
                 LlmRole.USER -> {
@@ -293,15 +344,15 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
      * into the preceding user turn as a `<system-reminder>` text block, which occupies the same position in
      * the prompt and so caches the same way.
      */
-    private fun addSystemMessage(out: MutableList<JsonObject>, text: String, model: String) {
+    private fun addSystemMessage(out: MutableList<JsonObject>, text: String, model: String, standalone: Boolean = true) {
         if (text.isBlank()) return
-        if (modelSupportsSystemMessages(model)) {
+        if (standalone && modelSupportsSystemMessages(model)) {
             out += buildJsonObject { put("role", "system"); put("content", text) }
             return
         }
         val reminder = buildJsonObject {
             put("type", "text")
-            put("text", "<system-reminder>\n$text\n</system-reminder>")
+            put("text", "$REMINDER_OPEN\n$text\n</system-reminder>")
         }
         val last = out.lastOrNull()
         val lastContent = last?.get("content") as? JsonArray
@@ -361,6 +412,86 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
 
     companion object {
         const val DEFAULT_BASE = "https://api.anthropic.com"
+
+        /** The opening tag of a folded operator instruction (see [addSystemMessage]). */
+        private const val REMINDER_OPEN = "<system-reminder>"
+
+        /** The API refuses a request with more strict tools than this ("Too many strict tools"). */
+        const val MAX_STRICT_TOOLS = 20
+
+        /**
+         * The optional parameters allowed across all strict tools together. The API's own ceiling is 24, but it
+         * also refuses a tool set whose compiled grammar is too large ("The compiled grammar is too large"), and
+         * each optional parameter roughly doubles part of that grammar, so the real ceiling is lower and depends
+         * on the whole set. This stays well under it.
+         */
+        const val MAX_STRICT_OPTIONAL_PARAMS = 8
+
+        /**
+         * The tools to mark strict: the ones taking the most arguments, where a malformed call is most likely and
+         * costs a whole round trip to correct, for as long as they fit the API's limits ([MAX_STRICT_TOOLS] tools,
+         * [MAX_STRICT_OPTIONAL_PARAMS] optional parameters between them). A tool that would not fit is skipped,
+         * not the rest. A tool with no arguments gains nothing from strict mode. Ties keep their order, so the
+         * choice (and the cached tool prefix) is the same on every request.
+         */
+        internal fun strictToolNames(tools: List<dev.ide.agent.ToolSpec>): Set<String> {
+            val chosen = LinkedHashSet<String>()
+            var optional = 0
+            tools.withIndex()
+                // Only schemas written for strict mode (every object closed with additionalProperties:false, as
+                // ToolSchemaBuilder emits). A third-party schema (an MCP server's) that is not would fail the request.
+                .filter { strictCompatible(it.value) }
+                .sortedWith(compareByDescending<IndexedValue<dev.ide.agent.ToolSpec>> { argumentCount(it.value) }.thenBy { it.index })
+                .forEach { (_, spec) ->
+                    if (chosen.size == MAX_STRICT_TOOLS) return@forEach
+                    val cost = optionalCount(spec)
+                    if (optional + cost > MAX_STRICT_OPTIONAL_PARAMS) return@forEach
+                    optional += cost
+                    chosen += spec.name
+                }
+            return chosen
+        }
+
+        /** Whether [message] is the API refusing the strict schemas themselves, as opposed to the request. */
+        internal fun strictSchemaRefused(message: String): Boolean {
+            val m = message.lowercase()
+            return "compiled grammar" in m || "too complex for compilation" in m ||
+                "strict tools" in m || "optional parameters" in m || "union types" in m
+        }
+
+        /** Every optional parameter in the schema, nested ones included: a property its object does not require. */
+        private fun optionalCount(spec: dev.ide.agent.ToolSpec): Int = runCatching {
+            optionalIn(AgentJson.parseToJsonElement(spec.parameters))
+        }.getOrDefault(Int.MAX_VALUE / 2)
+
+        private fun optionalIn(el: kotlinx.serialization.json.JsonElement): Int = when (el) {
+            is JsonObject -> {
+                val props = el["properties"] as? JsonObject
+                val required = (el["required"] as? JsonArray)
+                    ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }?.toSet().orEmpty()
+                (props?.keys?.count { it !in required } ?: 0) + el.values.sumOf(::optionalIn)
+            }
+            is JsonArray -> el.sumOf(::optionalIn)
+            else -> 0
+        }
+
+        private fun strictCompatible(spec: dev.ide.agent.ToolSpec): Boolean = runCatching {
+            closedObjects(AgentJson.parseToJsonElement(spec.parameters))
+        }.getOrDefault(false)
+
+        private fun closedObjects(el: kotlinx.serialization.json.JsonElement): Boolean = when (el) {
+            is JsonObject -> {
+                val isObject = "properties" in el || (el["type"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "object"
+                val closed = !isObject || (el["additionalProperties"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "false"
+                closed && el.values.all(::closedObjects)
+            }
+            is JsonArray -> el.all(::closedObjects)
+            else -> true
+        }
+
+        private fun argumentCount(spec: dev.ide.agent.ToolSpec): Int = runCatching {
+            AgentJson.parseToJsonElement(spec.parameters).asObj()?.get("properties").asObj()?.size ?: 0
+        }.getOrDefault(0)
         const val ANTHROPIC_VERSION = "2023-06-01"
         const val INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 
@@ -382,7 +513,7 @@ class AnthropicProvider(private val transport: LlmTransport) : LlmProvider {
         const val LONG_TTL = "1h"
 
         /** Model-id fragments whose models accept a `role: "system"` message inside `messages`. */
-        val SYSTEM_MESSAGE_MODELS = listOf("opus-5", "opus-4-8", "fable-5", "mythos-5")
+        val SYSTEM_MESSAGE_MODELS = listOf("opus-5", "opus-4-8", "fable-5", "mythos-5", "sonnet-5-5", "haiku-5-5")
 
         /** Anthropic's server-side web-search tool (GA; no beta header required). */
         const val WEB_SEARCH_TOOL = "web_search_20250305"
@@ -482,9 +613,15 @@ internal class AnthropicStreamDecoder {
                 out += LlmStreamEvent.Completed(stopReason)
             }
 
-            "error" -> out += LlmStreamEvent.Failed(
-                LlmErrors.parseErrorObj(null, json["error"].asObj(), null).message,
-            )
+            "error" -> {
+                // Anthropic reports an overload or rate limit mid-stream as an `error` event; the classified cause
+                // lets the loop wait out a rate limit instead of ending the turn.
+                val parsed = LlmErrors.parseErrorObj(null, json["error"].asObj(), null)
+                out += LlmStreamEvent.Failed(
+                    parsed.message,
+                    LlmHttpException(parsed.message, null, parsed.retryAfterMs, parsed.retryable, kind = parsed.kind, quota = parsed.quota),
+                )
+            }
         }
         return out
     }

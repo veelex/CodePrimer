@@ -24,6 +24,9 @@ keystore.properties
 # Local agent secrets — never commit
 agent.properties
 
+# The AdMob ids of a release build (see ads.properties.example). Never commit.
+ads.properties
+
 # The daily-challenge judge: a separate Vercel service, with deployment config tied to an account.
 # Kept out of the public repo for the same reason supabase/ is.
 judge/
@@ -62,6 +65,7 @@ dist/
 
 # Release announcement drafts (never commit; they feed `gh release create` from the working tree only)
 discord_release_*.txt
+discord_release_*.md
 
 # Self-hosting workspace (.platform). The DURABLE half is committed so a fresh checkout can be built by
 # CodeAssist itself: workspace.json (the module list), gradle-model.json (what Gradle exported), and

@@ -1,6 +1,7 @@
 package dev.ide.preview.impl
 
 import java.nio.file.Path
+import kotlin.math.roundToInt
 
 /**
  * Inputs to render a layout with the REAL Android view stack on device — the "layoutlib-on-device" path. The
@@ -24,8 +25,9 @@ class RealViewRequest(
     val density: Float,
     val night: Boolean,
     /** The `resources.ap_` to render against (binary manifest + `resources.arsc` + compiled res XML): the
-     *  build's compiled resources relinked with [layoutText], or the build's own if the relink was unavailable. */
-    val resourcesAp: Path,
+     *  build's compiled resources relinked with [layoutText], or the build's own if the relink was unavailable.
+     *  Null for a runtime that [reads source resources][RealViewRuntime.readsSourceResources]. */
+    val resourcesAp: Path?,
     /** What to load onto the `DexClassLoader`, as a mixed list the runtime splits by kind:
      *  - library `.jar`s (framework/library classes) → dexed via the shared cache + merged (stable layer),
      *  - the `R.jar` (`R.jar`/`preview-r.jar`, matched by name) → the volatile R layer,
@@ -56,11 +58,48 @@ class RealViewRequest(
     val smallestWidthDp: Int = 0,
     /** Layout direction the resources resolve under, for `-ldrtl` variants. */
     val rtl: Boolean = false,
+    /** The drawn image's size relative to [widthPx] x [heightPx]; see [scaledPx]. Layout always runs at full size. */
+    val renderScale: Float = 1f,
+    /**
+     * For a runtime that [reads source resources][RealViewRuntime.readsSourceResources] (no aapt2, no linked
+     * table): the `res/` folders, lowest priority first (each library's, then the module's own), the live
+     * buffer written to [layoutFile], and every package that has an `R` class (the app's and each library's).
+     * Empty and null for the device runtime, which reads [resourcesAp].
+     */
+    val resourceDirs: List<Path> = emptyList(),
+    val resourcePackages: List<String> = emptyList(),
+    val layoutFile: Path? = null,
+    /**
+     * aapt2's `R.txt` from the project's last build, when it has been built. The project's compiled classes
+     * hold those ids as constants, so a runtime that numbers resources itself must use the same numbers.
+     */
+    val builtResourceIds: Path? = null,
+    /**
+     * For a runtime that [inflates layout text][RealViewRuntime.inflatesRawLayouts]: the layout to inflate FROM ITS
+     * TEXT (already rewritten for the preview: `tools:` stand-ins, data binding unwrapped) instead of by id from
+     * [resourcesAp]. [resourcesAp] is then the last linked table, NOT relinked for this edit; everything but this
+     * layout resolves against it. Null = inflate [layoutName] by id as before.
+     */
+    val rawLayoutText: String? = null,
+    /**
+     * The `res/` folders whose `values*` files declare attributes (formats, enum and flag values): aapt2 reads
+     * those when it compiles a literal, and so does a runtime that [inflates layout text][RealViewRuntime.inflatesRawLayouts].
+     * Sent with every request, so that runtime can read them ahead of the first raw one. [libraryAttrResourceDirs]
+     * never change in place (exploded AARs: a runtime may key them by path); [attrResourceDirs] are the project's.
+     */
+    val attrResourceDirs: List<Path> = emptyList(),
+    val libraryAttrResourceDirs: List<Path> = emptyList(),
 ) {
     /** Transient in-process callback for fine render stages ("Dexing"/"Inflating"/"Drawing"), for the status
      *  chip. NOT serialized across the `:preview` IPC — each side sets its own (the daemon forwards over the
      *  AIDL stage callback; the caller relays those onto this). */
     var stageListener: ((String) -> Unit)? = null
+
+    companion object {
+        /** The image size, in pixels, of a [px]-pixel frame drawn at [scale]; both ends of the IPC agree on it. */
+        fun scaledPx(px: Int, scale: Float): Int =
+            if (scale >= 1f || scale <= 0f) px.coerceAtLeast(1) else (px * scale).roundToInt().coerceAtLeast(1)
+    }
 }
 
 /**
@@ -75,10 +114,19 @@ class RealViewResult(
     val height: Int = 0,
     val error: String? = null,
     val nativeBitmap: Any? = null,
+    /** The image as [width] x [height] packed ARGB pixels (not premultiplied), row by row: the form a runtime
+     *  with no platform bitmap and no image encoder to hand answers in. */
+    val argb: IntArray? = null,
     /** The captured hierarchy of the real inflated view tree (class/id/bounds/attributes per node), or null
      *  when the runtime didn't snapshot it. Carried up to [dev.ide.preview.LayoutPreviewResult.viewTree] so
      *  the Preview view can show the hierarchy + a tap-to-inspect panel over the real-view render. */
     val viewTree: dev.ide.preview.PreviewViewNode? = null,
+    /**
+     * Views that rendered as a stand-in or failed mid-frame, as `className\tmessage`: a class that is not on the
+     * classpath, a constructor that threw, an `onDraw` that threw or ran too long. The rest of the frame still
+     * rendered; these explain the gaps.
+     */
+    val problems: List<String> = emptyList(),
 )
 
 /**
@@ -89,7 +137,25 @@ class RealViewResult(
 interface RealViewRuntime {
     fun render(request: RealViewRequest): RealViewResult?
 
+    /**
+     * True for a runtime that renders from the project's resource FOLDERS rather than from an aapt2-linked
+     * table: the host then links nothing and sends [RealViewRequest.resourceDirs] instead of
+     * [RealViewRequest.resourcesAp]. The device runtime reads the linked table, because the framework's own
+     * `Resources` does; one driving layoutlib resolves source values itself.
+     */
+    val readsSourceResources: Boolean get() = false
+
+    /**
+     * True for a runtime that can inflate a layout from its text against an older linked table
+     * ([RealViewRequest.rawLayoutText]): a layout-only edit then needs no aapt2 relink. Such a runtime answers a
+     * request it cannot serve that way with an error starting [RAW_FALLBACK], and the host relinks and asks again.
+     */
+    val inflatesRawLayouts: Boolean get() = false
+
     companion object {
+        /** Prefix of [RealViewResult.error] for "this raw-layout request needs the linked path instead". */
+        const val RAW_FALLBACK = "raw-fallback:"
+
         val NONE: RealViewRuntime = object : RealViewRuntime {
             override fun render(request: RealViewRequest): RealViewResult? = null
         }

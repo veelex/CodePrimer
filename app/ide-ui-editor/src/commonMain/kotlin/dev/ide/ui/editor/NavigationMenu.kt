@@ -65,6 +65,7 @@ import dev.ide.ui.generated.resources.nav_usages
 import dev.ide.ui.icons.CaIcons
 import dev.ide.ui.theme.Ca
 import org.jetbrains.compose.resources.stringResource
+import dev.ide.ui.theme.eyebrow
 
 /**
  * The editor context menu's state: the action [Menu] (only the navigation actions applicable at the caret,
@@ -77,7 +78,7 @@ sealed interface NavMenuState {
 }
 
 /**
- * The unified editor context menu — a floating glass dropdown (styled like [CodeActionsMenu]) anchored under
+ * The unified editor context menu — a floating opaque dropdown (styled like [CodeActionsMenu]) anchored under
  * the caret, hosted in a `Popup` by [CodeEditor]. In [NavMenuState.Menu] it lists, in labeled sections that
  * appear only when non-empty: **Go to** (the applicable navigation actions), **Quick fixes**, and
  * **Intentions** (the caret's [actions]). Picking a nav action navigates (single target) or flips to
@@ -100,7 +101,7 @@ fun NavMenu(
 ) {
     Column(
         Modifier.width(width)
-            .background(Ide.colors.glassThick, RoundedCornerShape(Ca.radius.md))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(Ca.radius.md))
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(Ca.radius.md)),
     ) {
         when (state) {
@@ -149,7 +150,7 @@ fun NavMenu(
 @Composable
 private fun SectionHeader(text: String) {
     Text(
-        text.uppercase(), color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold,
+        text.uppercase(), color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.eyebrow, fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 2.dp),
     )
 }

@@ -30,6 +30,13 @@ object BuiltInSettingsPages {
      *  Read once at startup by the UI app state through [REOPEN_LAST_PROJECT_KEY]. */
     const val REOPEN_LAST_PROJECT = "reopenLastProject"
 
+    /** The launcher icon (Appearance), offered only where an [AppIcons.host] can switch it. */
+    const val APP_ICON = "appIcon"
+    const val APP_ICON_KEY = "settings.$APPEARANCE.$APP_ICON"
+    const val APP_ICON_DEFAULT = "default"
+    const val APP_ICON_PUMPKIN = "pumpkin"
+    const val APP_ICON_SNOWFLAKE = "snowflake"
+
     /** Full preference key of [REOPEN_LAST_PROJECT]. */
     const val REOPEN_LAST_PROJECT_KEY = "settings.$APPEARANCE.$REOPEN_LAST_PROJECT"
 
@@ -54,6 +61,14 @@ object BuiltInSettingsPages {
     /** Toggle key on the [BUILD_RUNTIME] page: weave the IDE log bridge into DEBUG builds so a running app
      *  forwards its logs to the Logcat tab. Read per build (device only); default on. */
     const val INJECT_APP_LOG = "injectAppLog"
+
+    /** Choice key on the [BUILD_RUNTIME] page: whether a debug build may download libraries already converted to
+     *  dex from the public dex repository instead of dexing them on the device. [PREBUILT_AUTO] (default) always,
+     *  [PREBUILT_WIFI] only on an unmetered connection, [PREBUILT_OFF] never. Read per build (device only). */
+    const val PREBUILT_LIBRARIES = "prebuiltLibraries"
+    const val PREBUILT_AUTO = "auto"
+    const val PREBUILT_WIFI = "wifi"
+    const val PREBUILT_OFF = "off"
 
     /** Action key on the [BUILD_RUNTIME] page (separate-process-capable hosts only): re-request the runtime
      *  notification permission the isolated build process needs. Handled UI-side (needs the platform permission
@@ -138,9 +153,23 @@ object BuiltInSettingsPages {
      *  back in-process (not covered yet), as does any remote failure. Read by `ComposePreviewService.previewIsolated()`. */
     const val PREVIEW_ISOLATE = "previewIsolate"
 
+    /** Preference key: inflate an edited XML layout from its text in the real-view preview, skipping aapt2. Only
+     *  a runtime that [inflates layout text][dev.ide.preview.impl.RealViewRuntime.inflatesRawLayouts] uses it, and
+     *  none does now: Android's needed ART hooks and hidden-API access, which Google Play refused (3.51.1). No
+     *  longer a toggle on the page; read by `IdeServices.realViewPreview`. */
+    const val LAYOUT_RAW_INFLATION = "layoutRawInflation"
+
     // Keys the backend special-cases (routed to a non-generic-store effect).
     const val CONFLICT_POLICY = "conflictPolicy"
     const val ANALYTICS = "analytics"
+
+    /** Toggle key on the [PRIVACY] page: whether the app may remind someone who stopped using it of a project
+     *  they left (default on). Read by the launcher that shows them (`ReturnReminders`, :ide-android). */
+    const val RETURN_REMINDERS = "returnReminders"
+
+    /** Toggle key on the [PRIVACY] page: the daily-challenge notifications (default on). Read by the launcher
+     *  that shows them (`ChallengeReminders`, :ide-android). */
+    const val CHALLENGE_REMINDERS = "challengeReminders"
     const val CLEAR_CACHES = "clearCaches"
     const val VIEW_LOGS = "viewLogs"
     const val BACKUP = "backup"
@@ -152,14 +181,19 @@ object BuiltInSettingsPages {
 
     private val d = IdeSettings()
 
-    /** All built-in pages in display order. [analyticsAvailable] gates the analytics toggle on the Privacy page.
+    /** All built-in pages in display order. [analyticsAvailable] gates the analytics toggle on the Privacy page,
+     *  and [returnReminders] the reminders switch there (only a host that can show them lists it).
      *  Code Style is not here: it has its own dedicated screen (the formatting profiles are per-language). */
-    fun all(analyticsAvailable: Boolean): List<SettingsPage> = listOf(
-        appearance, editor, completion, analysis, preview, build, buildRuntime, privacy(analyticsAvailable),
+    fun all(
+        analyticsAvailable: Boolean,
+        returnReminders: Boolean = false,
+    ): List<SettingsPage> = listOfNotNull(
+        appearance, editor, completion, analysis, preview, build, buildRuntime,
+        privacy(analyticsAvailable, returnReminders),
     )
 
     private val appearance = page(APPEARANCE, "Appearance", "moon", 0) {
-        listOf(
+        listOfNotNull(
             SettingControl.Choice(
                 "themeMode", "Theme", "Use a fixed theme or follow the operating system",
                 default = d.themeMode,
@@ -170,6 +204,12 @@ object BuiltInSettingsPages {
                 ),
             ),
             SettingControl.Choice(
+                "language", "Language", "The language of the interface. System default follows the device",
+                default = d.language,
+                options = listOf(SettingControl.Choice.Option(IdeSettings.LANGUAGE_SYSTEM, "System default")) +
+                    IdeSettings.LANGUAGES.map { (tag, name) -> SettingControl.Choice.Option(tag, name) },
+            ),
+            SettingControl.Choice(
                 "accent", "Accent", "The interface highlight color the whole expressive theme is generated from",
                 default = d.accent,
                 options = listOf(
@@ -178,13 +218,32 @@ object BuiltInSettingsPages {
                     SettingControl.Choice.Option(IdeSettings.ACCENT_VIOLET, "Violet"),
                     SettingControl.Choice.Option(IdeSettings.ACCENT_TEAL, "Teal"),
                     SettingControl.Choice.Option(IdeSettings.ACCENT_ORANGE, "Orange (Legacy)"),
+                    SettingControl.Choice.Option(IdeSettings.ACCENT_PUMPKIN, "Pumpkin"),
+                    SettingControl.Choice.Option(IdeSettings.ACCENT_AURORA, "Aurora"),
                     SettingControl.Choice.Option(IdeSettings.ACCENT_CUSTOM, "Custom"),
-                ),
+                    // App themes plugins ship, after the IDE's own. Read per call, so a plugin's appear once its
+                    // UI has loaded, and go when it is turned off.
+                ) + dev.ide.ui.theme.colors.ContributedAppThemes.all.map {
+                    SettingControl.Choice.Option(IdeSettings.ACCENT_THEME_PREFIX + it.id, it.name)
+                },
             ),
             SettingControl.Color(
                 "accentColor", "Custom color", "Pick any color; the full Material You theme regenerates from it",
                 default = d.accentColor,
             ),
+            // Read per call, so it appears once the host has installed its switcher.
+            AppIcons.host?.let { host ->
+                SettingControl.Choice(
+                    APP_ICON, "App icon",
+                    "The icon your launcher shows. Some launchers take a few seconds to update, and may remove a home screen shortcut to the old icon",
+                    default = host.current(),
+                    options = listOf(
+                        SettingControl.Choice.Option(APP_ICON_DEFAULT, "Default"),
+                        SettingControl.Choice.Option(APP_ICON_PUMPKIN, "Pumpkin"),
+                        SettingControl.Choice.Option(APP_ICON_SNOWFLAKE, "Snowflake"),
+                    ),
+                )
+            },
             SettingControl.Toggle(
                 "toolWindowActions", "Always show tool window actions",
                 "Keep the buttons in tool window headers visible. Off shows them only while the pointer is over a tool window or it is the one you're working in (mouse and trackpad only)",
@@ -199,6 +258,11 @@ object BuiltInSettingsPages {
                 "runFullScreen", "Full-screen Run output",
                 "Open a running program's output full screen, as on a phone in portrait. Off docks it beside the editor on wide screens and phones in landscape",
                 default = d.runFullScreen,
+            ),
+            SettingControl.Toggle(
+                "seasonal", "Seasonal touches",
+                "Small decorations around holidays, like bats after a successful build at Halloween or snow in winter. Your theme and editor only change if you choose to dress up",
+                default = d.seasonalTouches,
             ),
             SettingControl.Toggle(
                 REOPEN_LAST_PROJECT, "Reopen last project on launch",
@@ -219,6 +283,16 @@ object BuiltInSettingsPages {
                     SettingControl.Choice.Option(IdeSettings.CODE_FONT_MONOSPACE, "System monospace"),
                 ),
             ),
+            SettingControl.Choice(
+                "caretStyle", "Caret style", "How the text cursor is drawn",
+                default = d.caretStyle,
+                options = listOf(
+                    SettingControl.Choice.Option(IdeSettings.CARET_LINE, "Line"),
+                    SettingControl.Choice.Option(IdeSettings.CARET_BLOCK, "Block"),
+                    SettingControl.Choice.Option(IdeSettings.CARET_UNDERLINE, "Underline"),
+                    SettingControl.Choice.Option(IdeSettings.CARET_CANDLE, "Candle"),
+                ),
+            ),
             SettingControl.Toggle("fontLigatures", "Font ligatures", "Render programming ligatures (-> != >= …) when the code font has them", default = d.fontLigatures),
             SettingControl.Toggle("inlayHints", "Inlay hints", "Inferred types and parameter-name hints, shown inline", default = d.inlayHints),
             SettingControl.Toggle("semanticHighlighting", "Semantic highlighting", "Type-aware coloring layered over the lexer", default = d.semanticHighlighting),
@@ -226,6 +300,8 @@ object BuiltInSettingsPages {
             SettingControl.Toggle("wordWrap", "Word wrap", "Soft-wrap long lines at the viewport edge instead of scrolling horizontally", default = d.wordWrap),
             SettingControl.Toggle("wrapIndent", "Indent wrapped lines", "Align a wrapped line's continuation rows to its indentation (when word wrap is on)", default = d.wrapIndent),
             SettingControl.Toggle("horizontalScrollbar", "Horizontal scrollbar", "Show a draggable bar along the bottom edge while a line runs past the view (word wrap leaves nothing to scroll)", default = d.horizontalScrollbar),
+            SettingControl.Toggle("scrollGutter", "Scroll line numbers with the code", "Let the line number bar slide off screen when you scroll sideways, instead of staying pinned at the left edge", default = d.scrollGutter),
+            SettingControl.Toggle("inlineBlame", "Who changed this line", "In a Git project, show who last changed the caret's line, when, and why, faded after its end", default = d.inlineBlame),
             SettingControl.Choice(
                 CLOSE_UNSAVED, "Closing a tab with unsaved changes", "Ask first, or always save or discard the changes without asking",
                 default = CLOSE_UNSAVED_ASK,
@@ -238,7 +314,9 @@ object BuiltInSettingsPages {
             ),
             SettingControl.Toggle("twoAxisScroll", "Two-axis scrolling", "Drag in any direction to scroll both axes at once (touch)", default = d.twoAxisScroll, group = "Gestures"),
             SettingControl.Toggle("pinchZoom", "Pinch to zoom", "Pinch with two fingers to change the code font size", default = d.pinchZoom, group = "Gestures"),
+            SettingControl.Toggle("volumeKeysMoveCaret", "Volume keys move the cursor", "While typing on a phone, volume up moves the cursor left and volume down moves it right, instead of changing the volume", default = d.volumeKeysMoveCaret, group = "Gestures"),
             SettingControl.Toggle("softKeyboardSuggestions", "Keyboard suggestions", "Let the soft keyboard autocorrect, suggest, and auto-space (a normal keyboard). Turn off for raw code input, so a typed '.' doesn't get an auto-inserted space, at the cost of the suggestion strip.", default = d.softKeyboardSuggestions, group = "Keyboard"),
+            SettingControl.Toggle("symbolBar", "Symbol bar above the keyboard", "Show a row of coding symbols on top of the soft keyboard while typing, on phones, foldables and tablets alike", default = d.symbolBar),
         )
     }
 
@@ -326,6 +404,16 @@ object BuiltInSettingsPages {
                 "Run builds and your program in an isolated process so an out-of-memory crash can't take down the IDE. Off = build in-process (uses less memory, no isolation). Takes effect the next time you open a project.",
                 default = true,
             ),
+            SettingControl.Choice(
+                PREBUILT_LIBRARIES, "Download prebuilt libraries",
+                "Download libraries that are already converted for Android and indexed for the editor, instead of doing both on this device. A new project builds several times faster and its code completion is ready sooner. Wi-Fi only does that work on this device while you're on mobile data. Applies on the next build.",
+                default = PREBUILT_AUTO,
+                options = listOf(
+                    SettingControl.Choice.Option(PREBUILT_AUTO, "Automatically"),
+                    SettingControl.Choice.Option(PREBUILT_WIFI, "Wi-Fi only"),
+                    SettingControl.Choice.Option(PREBUILT_OFF, "Off"),
+                ),
+            ),
             SettingControl.Toggle(
                 INJECT_APP_LOG, "Forward app logs",
                 "On a debug build, inject a small log bridge into your app so its logs (logcat, println, crashes) stream to the Logcat tab. Debug builds only — release builds are never modified. Applies on the next build.",
@@ -382,8 +470,12 @@ object BuiltInSettingsPages {
         )
     }
 
-    private fun privacy(analyticsAvailable: Boolean) = page(PRIVACY, "Privacy & Data", "info", 50) {
+    private fun privacy(analyticsAvailable: Boolean, returnReminders: Boolean) = page(PRIVACY, "Privacy & Data", "info", 50) {
         buildList {
+            if (returnReminders) {
+                add(SettingControl.Toggle(RETURN_REMINDERS, "Reminders", "An occasional notification about a project you left unfinished. At most one a week.", default = true, group = "Privacy"))
+                add(SettingControl.Toggle(CHALLENGE_REMINDERS, "Daily challenge reminders", "When today's challenge is out, if you've played lately, and a few hours before it closes if your streak is on the line. Never at night.", default = true, group = "Privacy"))
+            }
             if (analyticsAvailable) {
                 add(SettingControl.Toggle(ANALYTICS, "Share performance analytics", "Anonymous performance metrics only — never your code or file names", default = false, group = "Privacy"))
             }

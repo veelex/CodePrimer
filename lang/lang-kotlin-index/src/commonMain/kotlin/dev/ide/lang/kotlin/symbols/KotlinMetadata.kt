@@ -2,6 +2,7 @@ package dev.ide.lang.kotlin.symbols
 
 import dev.ide.kotlin.classfile.ClassFile
 import dev.ide.kotlin.classfile.KotlinClassInfo
+import dev.ide.kotlin.classfile.KotlinContractCodec
 import dev.ide.kotlin.classfile.KotlinDeclaration
 import dev.ide.kotlin.classfile.KotlinModality
 import dev.ide.kotlin.classfile.KotlinTypeParameter
@@ -52,6 +53,9 @@ object KotlinMetadata {
          *  reference to it (`CardDefaults.`) denotes the INSTANCE, so its members are accessed like an
          *  instance's — not statics off a type. */
         val isObject: Boolean = false,
+        /** True when this class is a `companion object`. With [isObject], the singletons whose member
+         *  extensions an `import` can reach (`import okhttp3.MediaType.Companion.toMediaType`). */
+        val isCompanion: Boolean = false,
         /** True when this class is a Kotlin `interface` — it cannot be instantiated directly. */
         val isInterface: Boolean = false,
         /** True when this class is an `abstract` (or `sealed`) class — it cannot be instantiated directly. */
@@ -74,6 +78,15 @@ object KotlinMetadata {
     ) {
         /** Just the supertype classifier FQNs — for the supertype walk that doesn't need type arguments. */
         val supertypeFqns: List<String> get() = supertypes.mapNotNull { (it as? KotlinType)?.qualifiedName }
+
+        /** The [extensions] callable WITHOUT a dispatch receiver, so the receiver-keyed indexes may list them: a
+         *  facade's top-level extensions, and a singleton's member extensions (reachable through an import). A
+         *  regular class's member extensions are not: `RowScope`'s `Modifier.weight()` only applies with a
+         *  `RowScope` in scope, which the type's own shape already answers. Listed by receiver, the same
+         *  signature on `ContextualFlowRowOverflowScopeImpl` (experimental) resolved in a plain `Row`, and
+         *  `Modifier.weight(1f)` outside any `Row` was never reported. */
+        val receiverIndexableExtensions: List<KotlinSymbol>
+            get() = if (classFqn == null || isObject || isCompanion) extensions else emptyList()
     }
 
     /**
@@ -211,12 +224,12 @@ object KotlinMetadata {
         // constructors, which is the order the members were appended in before and which the consumers see.
         for (declaration in info.declarations) {
             if (declaration.kind != KotlinDeclaration.Kind.FUNCTION) continue
-            funcSymbol(declaration, ctx, owner, classTp, classFqn, composable)
+            funcSymbol(declaration, ctx, owner, classTp, classFqn, composable, info.typeParameters)
                 .let { if (it.isExtension) ext += it else own += it }
         }
         for (declaration in info.declarations) {
             if (declaration.kind != KotlinDeclaration.Kind.PROPERTY) continue
-            propSymbol(declaration, ctx, owner, classTp, classFqn)
+            propSymbol(declaration, ctx, owner, classTp, classFqn, info.typeParameters)
                 .let { if (it.isExtension) ext += it else own += it }
         }
         for (declaration in info.declarations) {
@@ -279,6 +292,7 @@ object KotlinMetadata {
             ext,
             companionObjectName = info.companionObjectName,
             isObject = info.classKind?.name == "OBJECT",
+            isCompanion = info.classKind?.name == "COMPANION_OBJECT",
             isInterface = info.classKind?.name == "INTERFACE",
             // SEALED is abstract for instantiation purposes too (a sealed class can't be instantiated directly).
             isAbstractClass = info.modality == KotlinModality.ABSTRACT || info.modality == KotlinModality.SEALED,
@@ -328,10 +342,13 @@ object KotlinMetadata {
         classTp: Map<Int, String>,
         declaringFqn: String?,
         composable: Set<String>,
+        /** The declaring class's type parameters: a member extension's receiver may be one of them
+         *  (`fun interface CustomStyle<S> { fun S.applyStyle() }`). */
+        classParams: List<KotlinTypeParameter> = emptyList(),
     ): KotlinSymbol {
         val tp = classTp + declaration.typeParameters.associate { it.id to it.name }
         val receiver = declaration.receiverType
-        val (recvFqn, recvParam) = receiver?.let { receiverInfo(it, declaration.typeParameters) }
+        val (recvFqn, recvParam) = receiver?.let { receiverInfo(it, declaration.typeParameters + classParams) }
             ?: (null to null)
         val params = declaration.parameters.joinToString(", ") { vp ->
             "${vp.name}: ${typeText(vp.varargElementType ?: vp.type, tp)}"
@@ -354,6 +371,7 @@ object KotlinMetadata {
                 argument.type?.let { typeRef(it, ctx, tp) } ?: KotlinType("kotlin.Any", context = ctx)
             },
             receiverTypeParam = recvParam,
+            receiverNullable = receiver?.isNullable == true,
             declaringClassFqn = declaringFqn,
             isComposable = declaration.name in composable,
             isInline = declaration.isInline,
@@ -361,6 +379,7 @@ object KotlinMetadata {
             isSuspend = declaration.isSuspend,
             varargParamIndex = declaration.parameters.indexOfFirst { it.varargElementType != null },
             paramHasDefault = declaration.parameters.map { it.declaresDefaultValue },
+            contract = declaration.contract.takeIf { it.isNotEmpty() }?.let(KotlinContractCodec::encode),
         )
     }
 
@@ -370,10 +389,11 @@ object KotlinMetadata {
         owner: KotlinSymbol?,
         classTp: Map<Int, String>,
         declaringFqn: String?,
+        classParams: List<KotlinTypeParameter> = emptyList(),
     ): KotlinSymbol {
         val tp = classTp + declaration.typeParameters.associate { it.id to it.name }
         val receiver = declaration.receiverType
-        val (recvFqn, recvParam) = receiver?.let { receiverInfo(it, declaration.typeParameters) }
+        val (recvFqn, recvParam) = receiver?.let { receiverInfo(it, declaration.typeParameters + classParams) }
             ?: (null to null)
         return KotlinSymbol(
             name = declaration.name,
@@ -389,6 +409,7 @@ object KotlinMetadata {
                 argument.type?.let { typeRef(it, ctx, tp) } ?: KotlinType("kotlin.Any", context = ctx)
             },
             receiverTypeParam = recvParam,
+            receiverNullable = receiver?.isNullable == true,
             declaringClassFqn = declaringFqn,
         )
     }

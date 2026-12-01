@@ -44,6 +44,11 @@ internal interface EngineContext {
      *  all read it too, so it stays engine-owned and is reached through here, not owned by the search service. */
     val indexService: IndexService
 
+    /** The library `res/` folder this workspace holds for index segment key [segmentKey] (`res-<content id>`), or
+     *  null. What turns a library resource declaration's portable path into a file here
+     *  (`ResourceDeclValue.located`). */
+    fun libraryResourceRoot(segmentKey: String): java.nio.file.Path?
+
     /** App-global signing-keystore registry. Shared infrastructure: the Android build's signing resolver
      *  reads it too, so it stays owned by the engine and is reached through here, not by the signing service. */
     val keystoreRegistry: KeystoreRegistry
@@ -100,6 +105,9 @@ internal interface EngineContext {
     /** Content roots to surface in the project tree (code + resources + assets) for [module]. */
     fun treeRoots(module: Module): List<Path>
 
+    /** Every file under [root] that is project content: derived-output directories inside it are skipped. */
+    fun contentFilesUnder(root: Path): List<Path>
+
     /** The live editor-buffer text for [path] (unsaved edits), or null when the file is not open. */
     fun overlayText(path: Path): String?
 
@@ -145,6 +153,19 @@ internal interface EngineContext {
 
     /** Every project `.java` file across all modules' source roots — the rename reference-sweep candidates. */
     fun projectJavaFiles(): List<Path>
+
+    /** Every project `.kt` file across all modules' source roots — the Kotlin usage-sweep candidates. */
+    fun projectKotlinFiles(): List<Path>
+
+    /** Where the reference at [offset] in Java [file] resolves (file, name offset), by Java's go-to-declaration;
+     *  a Kotlin declaration is reached through its light class. Null when nothing in the project. */
+    fun javaDeclarationAt(file: Path, text: String, offset: Int): Pair<Path, Int>?
+
+    /** [javaDeclarationAt] for several [offsets] in one Java file, parsed once; one answer per offset. */
+    fun javaDeclarationsAt(file: Path, text: String, offsets: List<Int>): List<Pair<Path, Int>?>
+
+    /** The analysis target a plugin provider is handed for [file]'s live buffer [text]; null when unanalysable. */
+    fun pluginTarget(file: Path, text: String): dev.ide.analysis.AnalysisTarget?
 
     /** True if [s] is a valid Java identifier (and not a reserved word) — the rename validator. */
     fun isValidJavaIdentifier(s: String): Boolean
@@ -194,6 +215,10 @@ internal interface EngineContext {
 
     /** Re-run the background index build over the current scope. */
     fun resyncIndex()
+
+    /** Ask the editor to re-analyze the open files among [paths], or every open file when null. Drops no
+     *  cache: see [dev.ide.analysis.Reanalysis], the published face of this. */
+    fun requestReanalysis(paths: Collection<Path>?)
 
     /** The workspace change-notification spine. A service that mutated the world PUBLISHES the fact here
      *  (e.g. [WorkspaceEventHub.librariesChanged] after a finished resolution wrote `libraries.json`);

@@ -534,6 +534,15 @@ data class UiReportedContent(
     val reviewText: String? = null,
     /** True when the review has already been hidden, so the action reads Restore rather than Hide. */
     val reviewHidden: Boolean = false,
+    /** The reported project's listing state, so its actions fit it. Null for a publisher report. */
+    val itemState: UiListingState? = null,
+    /** How many reports are open on the project, this one included. */
+    val itemOpenReports: Int = 0,
+    /** True when a publisher was reported rather than a project or a review. */
+    val isPublisherReport: Boolean = false,
+    val publisherHandle: String? = null,
+    val publisherName: String? = null,
+    val publisherBanned: Boolean = false,
 )
 
 /** [message] is shown verbatim on failure: the backend's quota and validation messages are user-facing. */
@@ -573,6 +582,70 @@ data class UiStoreReview(
 )
 
 /**
+ * A newer version of a project installed from the store.
+ *
+ * [installedVersion] is what this device installed; [item] is the listing as the store has it now, carrying
+ * [availableVersion]. [rootPath] is the folder the install lives in.
+ */
+/** One published version of a store project and its release notes, newest first in a list. */
+data class UiVersionNote(
+    val version: String,
+    val versionCode: Int,
+    /** Null when the publisher wrote none for this version. */
+    val changelog: String? = null,
+    /** ISO 8601, when the version went live; the UI renders it relative ("3 days ago"). */
+    val publishedAt: String? = null,
+)
+
+data class UiStoreUpdate(
+    val item: UiStoreItem,
+    val installedVersion: String?,
+    val availableVersion: String?,
+    val rootPath: String,
+)
+
+/**
+ * What the user changed in an installed store project since it was installed, by project-relative path.
+ *
+ * [modified] and [deleted] are files the store installed; an in-place update would undo those. [added] are
+ * the user's own new files, which an update leaves alone. [known] is false for an install made before the
+ * app kept a baseline: its changes cannot be told apart from the version itself, so it is never updated in
+ * place.
+ */
+data class UiLocalChanges(
+    val modified: List<String> = emptyList(),
+    val deleted: List<String> = emptyList(),
+    val added: List<String> = emptyList(),
+    val known: Boolean = true,
+    /** Whether the installed version's files are on this device, so the user's edits can be merged. */
+    val canMerge: Boolean = false,
+) {
+    /** Whether an in-place update would overwrite anything the user did. */
+    val blocksInPlace: Boolean get() = !known || modified.isNotEmpty() || deleted.isNotEmpty()
+}
+
+/**
+ * What merging an update into an edited project did. [conflicts] are files the user has to look at: they
+ * carry conflict markers where both sides changed the same lines (or, for a binary, the new version was
+ * written beside theirs as `<name>.new`).
+ */
+data class UiStoreMergeResult(
+    val success: Boolean,
+    val message: String,
+    val conflicts: List<String> = emptyList(),
+    val rootPath: String? = null,
+)
+
+/**
+ * The result of a Translate tap: the translated fields by name, or why there are none. A failure is a value
+ * rather than an exception because the button has to say something either way.
+ */
+data class UiTranslation(
+    val fields: Map<String, String> = emptyMap(),
+    val error: String? = null,
+)
+
+/**
  * Everything the reviews panel draws.
  *
  * [average] and [count] come from the reviews themselves, so the headline agrees with the list beneath it;
@@ -605,7 +678,55 @@ data class UiReviewPage(
  * A fixed set rather than free text: a moderator triaging a queue needs to sort by kind, and "other"
  * carries the detail field for everything that does not fit.
  */
-enum class UiReportReason { MALWARE, SPAM, COPYRIGHT, INAPPROPRIATE, BROKEN, OTHER }
+enum class UiReportReason {
+    MALWARE, SPAM, COPYRIGHT, INAPPROPRIATE, BROKEN, OTHER,
+
+    /** A publisher pretending to be someone else. Offered only when reporting a publisher. */
+    IMPERSONATION,
+}
+
+/** Where a project stands in the store's listings, as a moderator sees it. */
+enum class UiListingState {
+    LISTED,
+
+    /** Taken off the listings by a moderator; its page, link and installs stay. */
+    ARCHIVED,
+
+    /** Off the listings because several people reported it, until a moderator looks. */
+    HELD_FOR_REPORTS,
+
+    /** Removed: gone everywhere, deleted for good after 30 days unless restored. */
+    REMOVED,
+
+    /** Not published (a draft, pending, rejected or unpublished by its publisher). */
+    OTHER,
+}
+
+/**
+ * A moderator's view of one project, which decides what their menu on its page offers.
+ *
+ * [holdReason] is what its publisher was told when it was archived or removed. [purgeAtMs] is when a removed
+ * one is deleted for good.
+ */
+data class UiModeratedItem(
+    val slug: String,
+    val title: String,
+    val state: UiListingState,
+    val holdReason: String? = null,
+    val purgeAtMs: Long? = null,
+    val editorsChoice: Boolean = false,
+    val publisherHandle: String? = null,
+    val publisherName: String? = null,
+    val publisherBanned: Boolean = false,
+    val publisherVerified: Boolean = false,
+    /** Its approved versions, newest first: what it can be rolled back to. */
+    val versions: List<UiModeratedVersion> = emptyList(),
+    val openReports: List<UiModeratedReport> = emptyList(),
+)
+
+data class UiModeratedVersion(val version: String, val versionCode: Int, val current: Boolean)
+
+data class UiModeratedReport(val reason: String, val detail: String? = null)
 
 
 // ---- publisher profiles ----
@@ -627,6 +748,8 @@ data class UiPublisherProfile(
     val verified: Boolean = false,
     val followers: Int = 0,
     val following: Boolean = false,
+    /** When the publisher's account was created, ISO 8601. Null hides the "Joined" chip. */
+    val joinedAt: String? = null,
     val projectCount: Int = 0,
     val totalInstalls: Int = 0,
     val totalLikes: Int = 0,

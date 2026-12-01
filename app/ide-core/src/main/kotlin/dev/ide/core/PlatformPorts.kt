@@ -58,6 +58,22 @@ val STORE_SUBMISSION_SERVICE = ServiceKey<dev.ide.store.StoreSubmissionService>(
 /** Ratings and reviews. Reads are anonymous; writes need the account service, so the launcher builds both. */
 val STORE_REVIEW_SERVICE = ServiceKey<dev.ide.store.StoreReviewService>("platform.storeReviews")
 
+/**
+ * Shows the store backend which build this is, with a statement the app cannot write for itself (on Android,
+ * Play Integrity). The backend serves every build of this open-source app and has no other way to tell an
+ * official one from a modified one.
+ *
+ * [attest] is called when an account is adopted (a sign-in, or a stored session restored at launch) with that
+ * account's id, because the statement is made for one account and cannot be reused for another. It must not
+ * block: the host does the work on its own thread, and a failure is silent. Absent (desktop, tests, a build with
+ * no cloud project configured) nothing is attested.
+ */
+fun interface BuildAttestor {
+    fun attest(userId: String?)
+}
+
+val BUILD_ATTESTOR = ServiceKey<BuildAttestor>("platform.buildAttestor")
+
 /** Moderation: the review queue and the decisions on it. Needs a signed-in session, and the database only
  *  answers an account listed in `store_admins`, so on almost every install this resolves to a service whose
  *  every surface is hidden. Absent (desktop / tests) is the same as not being a moderator. */
@@ -67,6 +83,23 @@ val STORE_MODERATION_SERVICE = ServiceKey<dev.ide.store.StoreModerationService>(
  *  Supabase config and where the judge is deployed. Absent (desktop / tests) resolves to a service that
  *  reports challenges unavailable, and the tab explains itself rather than failing. */
 val DAILY_CHALLENGE_SERVICE = ServiceKey<dev.ide.store.DailyChallengeService>("platform.dailyChallenges")
+
+/** The "Get plugins" page's list of downloadable plugins (the backend's `plugin_catalog`). Absent (tests,
+ *  unconfigured builds) leaves the page saying the list is unavailable. */
+val PLUGIN_DOWNLOAD_SERVICE = ServiceKey<dev.ide.store.PluginDownloadService>("platform.pluginDownloads")
+
+/** What the host can tell about, and do with, an installed plugin app: its install facts, its system page,
+ *  uninstalling it. Android only; absent elsewhere, where the detail page leaves those rows out. */
+val PLUGIN_PACKAGES = ServiceKey<dev.ide.core.plugins.PluginPackages>("platform.pluginPackages")
+
+/** Learn's online half: the published lesson catalog (later account progress and lesson discussions).
+ *  Registered by the launcher. Absent (tests, unconfigured builds) leaves Learn on its bundled catalog. */
+val LEARN_REMOTE_SERVICE = ServiceKey<dev.ide.store.LearnRemoteService>("platform.learnRemote")
+
+/** CodeAssist Free AI: the points wallet and the proxy's address. Registered by the launcher next to the store
+ *  account service, whose session it borrows. Absent resolves to a service that reports the tier unavailable,
+ *  and the agent offers bring-your-own-key providers only. */
+val AI_CREDITS_SERVICE = ServiceKey<dev.ide.store.AiCreditsService>("platform.aiCredits")
 
 /**
  * A host that can raise an OS-level notification.
@@ -83,6 +116,45 @@ interface NotificationPresenter {
 }
 
 /**
+ * A host that reminds someone who stopped using the app of what they left (see
+ * [dev.ide.core.reengage.ReturnNudges]). It is told how each build ended, which is what the reminders are
+ * decided from; the deciding and the showing happen in the launcher, when the engine may not be running.
+ *
+ * Optional: a host with no notifications (desktop, tests) registers none.
+ */
+val RETURN_NUDGE_HOST = ServiceKey<ReturnNudgeHost>("platform.returnNudges")
+
+/** Implemented by the launcher; see [RETURN_NUDGE_HOST]. */
+interface ReturnNudgeHost {
+    /** A build or run of the project at [projectRoot] ended. A build the user stopped is not reported. */
+    fun buildFinished(projectRoot: String, projectName: String, succeeded: Boolean)
+
+    /** The project at [projectRoot] became the one that is open. */
+    fun projectOpened(projectRoot: String, projectName: String) {}
+}
+
+/**
+ * A host that reminds the user of the daily coding challenge: that today's problem is out, and that it closes
+ * soon when a streak rides on it (see [dev.ide.core.reengage.ChallengeNudges]). Told what the user does with the
+ * challenges; deciding and showing happen in the launcher, when the engine may not be running.
+ *
+ * Days are UTC epoch days, the challenge's calendar. Optional: a host with no notifications registers none.
+ */
+val CHALLENGE_REMINDER_HOST = ServiceKey<ChallengeReminderHost>("platform.challengeReminders")
+
+/** Implemented by the launcher; see [CHALLENGE_REMINDER_HOST]. */
+interface ChallengeReminderHost {
+    /** The user opened the Challenges tab. */
+    fun challengesOpened()
+
+    /** The user opened the problem of [day], which starts its solve clock. */
+    fun challengeStarted(day: Long)
+
+    /** [day] is solved, as a read of it or an accepted submission said; [streak] counts it. */
+    fun challengeSolved(day: Long, streak: Int)
+}
+
+/**
  * A host that can restart the whole application.
  *
  * Plugins are loaded once per process, so a plugin the user installs, updates, uninstalls or toggles takes
@@ -92,9 +164,47 @@ interface NotificationPresenter {
  */
 val APP_RESTARTER = ServiceKey<AppRestarter>("platform.appRestarter")
 
+/**
+ * A host that can run a second, throwaway copy of the IDE with a plugin under development loaded straight from
+ * its build output: the plugin's "Run". On Android it is the same installed app in its own process, with its own
+ * home (projects, preferences, caches), so the plugin can crash or freeze it without touching the IDE the
+ * developer is working in, and nothing is installed or restarted to try a change. Absent (desktop, tests) means
+ * a plugin project offers only "Install plugin".
+ */
+val PLUGIN_SANDBOX = ServiceKey<PluginSandbox>("platform.pluginSandbox")
+
+/** Implemented by the launcher; see [PLUGIN_SANDBOX]. */
+interface PluginSandbox {
+    /**
+     * Stop any sandbox already running and start a fresh one that loads the plugin in [apk], writing progress
+     * to [log]. Returns false when it could not be started, having said why through [log].
+     */
+    fun launch(apk: java.nio.file.Path, log: (String) -> Unit): Boolean
+
+    companion object {
+        /**
+         * Begins the [dev.ide.platform.log.LogRecord.source] of a record the sandbox's plugin logged, relayed into
+         * the real IDE's log so its developer reads it where they work (`sandbox:<plugin id>`). The real IDE shows
+         * those in its Logs viewer and nothing more: the sandbox already put up its own error dialog, and its
+         * errors are not the real IDE's to report.
+         */
+        const val LOG_SOURCE_PREFIX = "sandbox:"
+
+        /** True for a record relayed from the sandbox; see [LOG_SOURCE_PREFIX]. */
+        fun isRelayed(record: dev.ide.platform.log.LogRecord): Boolean = record.source?.startsWith(LOG_SOURCE_PREFIX) == true
+    }
+}
+
 /** Implemented by the launcher; see [APP_RESTARTER]. */
 interface AppRestarter {
     /** Take the app down, every process of it, and bring its UI back up. Does not return on a host that
      *  really restarts, so the caller must have finished whatever has to survive (saving open files). */
     fun restart()
+
+    /**
+     * An installed plugin was loaded, reloaded or unloaded in the UI process while the app runs: bring the
+     * app's other processes that load plugins for themselves up to date without restarting the UI. A host with
+     * no such processes does nothing.
+     */
+    fun refreshPluginProcesses() {}
 }

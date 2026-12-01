@@ -70,6 +70,11 @@ class LayoutPreviewResult(
      * no PNG encode/decode. The UI prefers this over [renderedImage] when present; desktop never sets it.
      */
     val renderedNativeImage: Any? = null,
+    /** The same real-view render as packed ARGB pixels (not premultiplied), with their size: what a host with
+     *  neither a platform bitmap nor an encoder answers in. */
+    val renderedArgb: IntArray? = null,
+    val renderedArgbWidth: Int = 0,
+    val renderedArgbHeight: Int = 0,
     /**
      * The captured hierarchy of the REAL inflated view tree (device "layoutlib" path), or null for the
      * owned-rendering path (where [root] already carries the geometry). When present the UI drives its
@@ -110,6 +115,12 @@ data class PreviewRequest(
     val night: Boolean = false,
     /** Request the on-device real-view ("layoutlib") render; the backend falls back to owned rendering if it can't. */
     val realViews: Boolean = false,
+    /**
+     * The real-view image's size relative to [widthPx] x [heightPx] (0 < scale <= 1): the layout is measured and
+     * laid out at the full size, and only drawn smaller, so a design surface showing it zoomed out does not pay
+     * for pixels it cannot show. The captured view bounds stay in full-size pixels.
+     */
+    val renderScale: Float = 1f,
 )
 
 /**

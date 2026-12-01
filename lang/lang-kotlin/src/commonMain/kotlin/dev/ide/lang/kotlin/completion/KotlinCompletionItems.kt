@@ -145,14 +145,29 @@ internal object KotlinCompletionItems {
      * `operator`/`infix` are deliberately absent: those are inherited by an override, so repeating them is
      * optional noise.
      */
-    private fun overrideHeader(m: KotlinSymbol): String {
+    private fun overrideHeader(m: KotlinSymbol, isVar: Boolean = false): String {
         val ret = (m.type as? KotlinType)?.toString()?.takeIf { it.isNotBlank() && it != "Unit" }
         val tail = ret?.let { ": $it" } ?: ""
-        if (m.kind != SymbolKind.METHOD) return "override val ${m.name}$tail"
+        // A mutable property stays mutable: a `val` cannot override a `var` (VAR_OVERRIDDEN_BY_VAL).
+        // A member EXTENSION keeps its receiver (`fun StyleScope.applyStyle()`): without it the stub declares a
+        // different member that overrides nothing.
+        val name = receiverPrefixOf(m) + m.name
+        if (m.kind != SymbolKind.METHOD) return (if (isVar) "override var " else "override val ") + name + tail
         val annotations = if (m.isComposable) "@Composable " else ""
         val suspend = if (m.isSuspend) "suspend " else ""
-        return annotations + "override ${suspend}fun${typeParameterListOf(m)} ${m.name}" +
+        return annotations + "override ${suspend}fun${typeParameterListOf(m)} $name" +
             paramListOf(m.signature, m.varargParamIndex) + tail
+    }
+
+    /** `Receiver.` for a member extension, `""` otherwise. A receiver still naming a type parameter (the
+     *  member's own `<T> T.x()`, or a class parameter the subtype left unbound) is written as that parameter;
+     *  a function-type receiver is parenthesized, as Kotlin requires. */
+    private fun receiverPrefixOf(m: KotlinSymbol): String {
+        val fqn = m.receiverTypeFqn ?: return ""
+        val text = m.receiverTypeParam
+            ?: KotlinType(fqn, m.receiverTypeArgs, nullable = m.receiverNullable).toString()
+        val nullable = if (m.receiverTypeParam != null && m.receiverNullable) "?" else ""
+        return if ("->" in text) "($text)$nullable." else "$text$nullable."
     }
 
     /** ` <T, R : Number>` for a generic member (note the leading space), or `""`. A `kotlin.Any` bound is
@@ -171,10 +186,14 @@ internal object KotlinCompletionItems {
 
     /** The full `override` stub for an inherited member [m] — a function body / property getter that throws
      *  `TODO(...)`. Shared by completion's [overrideItem] and the implement-members quick-fix. */
-    fun overrideStubText(m: KotlinSymbol): String {
-        val header = overrideHeader(m)
+    fun overrideStubText(m: KotlinSymbol, isVar: Boolean = false): String {
+        val header = overrideHeader(m, isVar)
         val todo = "TODO(\"Not yet implemented\")"
-        return if (m.kind == SymbolKind.METHOD) "$header {\n    $todo\n}" else "$header\n    get() = $todo"
+        return when {
+            m.kind == SymbolKind.METHOD -> "$header {\n    $todo\n}"
+            isVar -> "$header\n    get() = $todo\n    set(value) {}"
+            else -> "$header\n    get() = $todo"
+        }
     }
 
     /**
@@ -185,15 +204,19 @@ internal object KotlinCompletionItems {
      * `override`/`fun`/`val` + modifiers the user already typed before the name — supplied so accepting after
      * `override fun onCr|` REPLACES that text instead of inserting a second `override fun` beside it.
      */
-    fun overrideItem(m: KotlinSymbol, indent: String = "", leadingDelete: TextRange? = null): CompletionItem {
-        val header = overrideHeader(m)
+    fun overrideItem(
+        m: KotlinSymbol, indent: String = "", leadingDelete: TextRange? = null, isVar: Boolean = false,
+    ): CompletionItem {
+        val header = overrideHeader(m, isVar)
         val todo = "TODO(\"Not yet implemented\")"
         // Re-indent the stub's continuation lines to the member's column (the same way the implement-members
         // quick-fix does), since the editor inserts completion text verbatim without re-indenting.
-        val insert = overrideStubText(m).replace("\n", "\n$indent")
+        val insert = overrideStubText(m, isVar).replace("\n", "\n$indent")
         val sel = insert.indexOf(todo)
         return CompletionItem(
-            label = header,
+            // As IntelliJ shows it (`OverrideKeywordHandler`'s PlaceholderBodyRenderer): a function carries a
+            // `{...}` placeholder body.
+            label = if (m.kind == SymbolKind.METHOD) "$header {...}" else header,
             insertText = insert,
             kind = if (m.kind == SymbolKind.METHOD) CompletionItemKind.METHOD else CompletionItemKind.FIELD,
             detail = "override",
@@ -206,11 +229,11 @@ internal object KotlinCompletionItems {
 
     /** An `override val name: Type` stub for a primary-constructor parameter overriding an inherited open
      *  property. [overrideAlreadyTyped] drops the leading `override ` when the user has already typed it (so
-     *  accepting after `class Foo(override |)` inserts `val name: Type`, not a duplicate keyword). Always emits
-     *  `val` (matching [overrideItem]); a supertype `var` still compiles when narrowed to `val`. */
-    fun ctorOverrideParam(m: KotlinSymbol, overrideAlreadyTyped: Boolean): CompletionItem {
+     *  accepting after `class Foo(override |)` inserts `val name: Type`, not a duplicate keyword). A supertype
+     *  `var` is overridden by a `var` ([isVar]): a `val` cannot override it. */
+    fun ctorOverrideParam(m: KotlinSymbol, overrideAlreadyTyped: Boolean, isVar: Boolean = false): CompletionItem {
         val ret = (m.type as? KotlinType)?.toString()?.takeIf { it.isNotBlank() && it != "Unit" }
-        val body = "val ${m.name}" + (ret?.let { ": $it" } ?: "")
+        val body = (if (isVar) "var " else "val ") + m.name + (ret?.let { ": $it" } ?: "")
         val header = "override $body"
         return CompletionItem(
             label = header,
@@ -228,6 +251,15 @@ internal object KotlinCompletionItems {
     fun namedArgItem(p: ParamInfo, bareName: Boolean = false): CompletionItem = CompletionItem(
         label = "${p.name} =",
         insertText = if (bareName) p.name else "${p.name} = ",
+        kind = CompletionItemKind.PARAMETER,
+        detail = p.type?.let { typeLabel(it) },
+        sortPriority = -1,
+    )
+
+    /** A named argument with its value already written (`flag = true`, `p = null`, `size = size`). */
+    fun namedArgValueItem(p: ParamInfo, value: String): CompletionItem = CompletionItem(
+        label = "${p.name} = $value",
+        insertText = "${p.name} = $value",
         kind = CompletionItemKind.PARAMETER,
         detail = p.type?.let { typeLabel(it) },
         sortPriority = -1,
@@ -282,7 +314,12 @@ internal object KotlinCompletionItems {
         return last.takeIf { TypeRendering.isFunctionType(it.qualifiedName) }
     }
 
-    /** Extract the parameter list `(message: String)` from a `(message: String): Unit` signature. */
+    /**
+     * Extract the parameter list `(message: String)` from a `(message: String): Unit` signature, with every
+     * parameter type in Kotlin terms. A Java method's signature is decoded from bytecode with Java's names
+     * (`(index: int, items: String[])`), which a label must not show and an override stub must not write:
+     * `override fun test(value: int)` does not compile.
+     */
     private fun paramListOf(sig: String?, varargIndex: Int = -1): String {
         if (sig.isNullOrEmpty()) return "()"
         val i = sig.lastIndexOf("): ")
@@ -291,18 +328,51 @@ internal object KotlinCompletionItems {
             sig.startsWith("(") -> sig // a constructor's "(params)" with no return
             else -> "()"
         }
-        if (varargIndex < 0 || !list.startsWith("(") || !list.endsWith(")")) return list
-        // A `vararg` parameter is rendered with its ELEMENT type on both paths (the source model keeps the
-        // declared text; the `@Metadata` decode reads `varargElementType`), so the keyword is the only thing
-        // missing, and without it the stub takes an `Int` where the supertype takes `vararg Int`, which
-        // overrides nothing.
+        if (!list.startsWith("(") || !list.endsWith(")")) return list
         val parts = splitParams(list.substring(1, list.length - 1))
-        if (varargIndex >= parts.size) return list
+        // A `vararg` parameter is rendered with its ELEMENT type (the source model keeps the declared text; the
+        // `@Metadata` decode reads `varargElementType`; a Java `String[]` loses its `[]` here), so the keyword is
+        // the only thing missing, and without it the stub takes an `Int` where the supertype takes `vararg Int`,
+        // which overrides nothing.
         return parts.mapIndexed { idx, part ->
-            if (idx != varargIndex) part
-            else part.takeWhile { it.isWhitespace() } + "vararg " + part.trimStart()
+            val vararg = idx == varargIndex
+            val kotlin = kotlinParam(part, vararg)
+            if (!vararg) kotlin else kotlin.takeWhile { it.isWhitespace() } + "vararg " + kotlin.trimStart()
         }.joinToString(",", prefix = "(", postfix = ")")
     }
+
+    /** `name: Type` with Type in Kotlin's spelling; [vararg] drops the one array level the keyword stands for. */
+    private fun kotlinParam(part: String, vararg: Boolean): String {
+        val colon = part.indexOf(':')
+        if (colon < 0) return part
+        val type = part.substring(colon + 1).trim()
+        val element = if (vararg && type.endsWith("[]")) type.removeSuffix("[]").trim() else type
+        return part.substring(0, colon + 1) + " " + javaTypeTextToKotlin(element)
+    }
+
+    /**
+     * A Java type as Kotlin writes it: `int` -> `Int`, `Object` -> `Any`, `int[]` -> `IntArray`, `String[][]` ->
+     * `Array<Array<String>>`. Kotlin type text passes through unchanged (it never has `[]` or a lowercase
+     * primitive name).
+     */
+    internal fun javaTypeTextToKotlin(type: String): String {
+        if (type.endsWith("[]")) {
+            val element = type.removeSuffix("[]").trim()
+            if (!element.endsWith("[]")) JAVA_PRIMITIVE_ARRAYS[element]?.let { return it }
+            return "Array<${javaTypeTextToKotlin(element)}>"
+        }
+        return JAVA_TO_KOTLIN_NAMES[type] ?: type
+    }
+
+    private val JAVA_TO_KOTLIN_NAMES = mapOf(
+        "int" to "Int", "long" to "Long", "short" to "Short", "byte" to "Byte", "boolean" to "Boolean",
+        "char" to "Char", "float" to "Float", "double" to "Double", "void" to "Unit", "Object" to "Any",
+    )
+
+    private val JAVA_PRIMITIVE_ARRAYS = mapOf(
+        "int" to "IntArray", "long" to "LongArray", "short" to "ShortArray", "byte" to "ByteArray",
+        "boolean" to "BooleanArray", "char" to "CharArray", "float" to "FloatArray", "double" to "DoubleArray",
+    )
 
     /** Split a rendered parameter list on the commas that SEPARATE parameters, so a comma nested in a generic
      *  argument list or a function type stays put (`a: Map<String, Int>, b: (Int, Int) -> Unit` is two

@@ -9,15 +9,24 @@ import java.nio.file.Path
  * `resources.ap_` (a zip holding the binary manifest + `resources.arsc` + compiled res) and generates
  * `R.java`. `--auto-add-overlay` lets later source sets (build type / flavor) overlay the main set.
  */
-class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
+class Aapt2Subprocess(
+    private val aapt2: Path,
+    /** When set, commands go to this long-lived process first (see [Aapt2Daemon]); a fresh process is launched
+     *  for any command it cannot answer. For a caller that runs aapt2 per edit; a build leaves it unset. */
+    private val daemon: Aapt2Daemon? = null,
+) : Aapt2 {
 
-    override fun compile(resDirs: List<Path>, outDir: Path): Aapt2CompileResult {
+    /** Run [cmd] (the binary first): through the daemon when there is one and it answers, else as a process. */
+    private fun exec(cmd: List<String>): ToolResult =
+        Aapt2InProcess.runner?.invoke(cmd.drop(1)) ?: daemon?.run(cmd.drop(1)) ?: Subprocess.run(cmd)
+
+    override fun compile(resDirs: List<Path>, outDir: Path, crunch: Boolean): Aapt2CompileResult {
         Files.createDirectories(outDir)
         val archives = ArrayList<Path>()
         val log = ArrayList<String>()
         resDirs.filter { Files.isDirectory(it) }.forEachIndexed { i, resDir ->
             val archive = outDir.resolve("res-$i.zip")
-            val r = Subprocess.run(listOf(aapt2.toString(), "compile", "--dir", resDir.toString(), "-o", archive.toString()))
+            val r = exec(listOf(aapt2.toString(), "compile", "--dir", resDir.toString(), "-o", archive.toString()) + if (crunch) emptyList() else listOf("--no-crunch"))
             log += r.log
             if (!r.success) return Aapt2CompileResult(archives, ToolResult(false, log + selfTest()))
             if (Files.exists(archive)) archives.add(archive)
@@ -32,7 +41,7 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
      * a different aapt2 prebuilt. If it prints a version, the binary runs and the failure is in the inputs.
      */
     private fun selfTest(): List<String> {
-        val r = Subprocess.run(listOf(aapt2.toString(), "version"))
+        val r = exec(listOf(aapt2.toString(), "version"))
         val banner = r.log.joinToString(" ").trim()
         return if (r.success)
             listOf("[diagnostic] `aapt2 version` works ($banner) — the binary runs; the failure is in the compile inputs/args.")
@@ -59,6 +68,10 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
         protoFormat: Boolean,
         overlays: List<Path>,
         rTxt: Path?,
+        includes: List<Path>,
+        packageId: Int?,
+        stableIds: Path?,
+        emitIds: Path?,
     ): ToolResult {
         Files.createDirectories(genJavaDir)
         outApk.parent?.let { Files.createDirectories(it) }
@@ -68,6 +81,11 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
             add(aapt2.toString()); add("link")
             add("-o"); add(outApk.toString())
             add("-I"); add(androidJar.toString())
+            includes.forEach { add("-I"); add(it.toString()) }
+            packageId?.let {
+                add("--package-id"); add("0x" + it.toString(16))
+                if (it < 0x7f) add("--allow-reserved-package-id")
+            }
             add("--manifest"); add(manifest.toString())
             add("--java"); add(genJavaDir.toString())
             add("--custom-package"); add(customPackage)
@@ -82,6 +100,9 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
             if (protoFormat) add("--proto-format")
             // `--output-text-symbols` writes the R symbol table (`R.txt`) an AAR ships for its consumers.
             rTxt?.let { add("--output-text-symbols"); add(it.toString()) }
+            // Ids carried from one link to the next: a resource keeps the id it had, and a new one takes a free id.
+            stableIds?.let { add("--stable-ids"); add(it.toString()) }
+            emitIds?.let { add("--emit-ids"); add(it.toString()) }
             add("--min-sdk-version"); add(minSdk.toString())
             add("--target-sdk-version"); add(targetSdk.toString())
             add("--auto-add-overlay")
@@ -89,7 +110,7 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
             // `-R` marks an overlay: it overrides resources the base archives also define (and adds new ones).
             overlays.forEach { add("-R"); add(it.toString()) }
         }
-        val r = Subprocess.run(cmd)
+        val r = exec(cmd)
         return if (r.success) r else ToolResult(false, r.log + selfTest())
     }
 
@@ -115,7 +136,7 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
             add("--target-sdk-version"); add(targetSdk.toString())
             addAll(compiled.map { it.toString() })
         }
-        return Subprocess.run(cmd)
+        return exec(cmd)
     }
 
     override fun convert(input: Path, output: Path, toProto: Boolean): ToolResult {
@@ -126,7 +147,19 @@ class Aapt2Subprocess(private val aapt2: Path) : Aapt2 {
             "--output-format", if (toProto) "proto" else "binary",
             input.toString(),
         )
-        val r = Subprocess.run(cmd)
+        val r = exec(cmd)
         return if (r.success) r else ToolResult(false, r.log + selfTest())
     }
+}
+
+/**
+ * aapt2 for a host that cannot start a process: the tool linked into the host itself.
+ *
+ * An iOS app may not launch a program, so the aapt2 it carries is a library and a run of it is a call. A host
+ * with one sets [runner] (the arguments without the binary's name in, the result out) before any build, and
+ * every [Aapt2Subprocess] then goes through it; the path it was given names nothing and is never run.
+ */
+object Aapt2InProcess {
+    @Volatile
+    var runner: ((List<String>) -> ToolResult)? = null
 }
